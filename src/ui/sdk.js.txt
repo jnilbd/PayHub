@@ -1,0 +1,29 @@
+/*! PayHub browser helper. Your SECRET key must stay on your server — this file never uses it.
+ * Usage:
+ *   <script src="__PUBLIC_URL__/sdk.js"></script>
+ *   PayHub.pay({ endpoint: '/create-payment', data: { order_id: 'A1' } })   // your server returns { checkout_url }
+ *   PayHub.button('#pay', { endpoint: '/create-payment', data: () => ({ order_id: 'A1' }) })
+ */
+(function (w) {
+  var BASE = '__PUBLIC_URL__';
+  function ok(u) { try { return new URL(u).origin === BASE; } catch (e) { return false; } }
+  async function pay(opt) {
+    var r = await fetch(opt.endpoint, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(typeof opt.data === 'function' ? opt.data() : opt.data || {}) });
+    var j = await r.json();
+    if (!j.checkout_url || !ok(j.checkout_url)) throw new Error(j.error || 'checkout_url missing');
+    w.location.href = j.checkout_url;
+  }
+  function button(sel, opt) {
+    var el = typeof sel === 'string' ? document.querySelector(sel) : sel;
+    if (!el) return;
+    el.addEventListener('click', async function (e) {
+      e.preventDefault(); el.disabled = true; var t = el.textContent; el.textContent = 'অপেক্ষা করুন…';
+      try { await pay(opt); } catch (err) { el.disabled = false; el.textContent = t; (opt.onError || alert)(err.message || String(err)); }
+    });
+  }
+  async function status(paymentId) {
+    var r = await fetch(BASE + '/c/' + encodeURIComponent(paymentId) + '/status');
+    return r.json();
+  }
+  w.PayHub = { pay: pay, button: button, status: status, version: '1.0.0' };
+})(window);

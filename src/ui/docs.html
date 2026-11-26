@@ -1,0 +1,79 @@
+<!doctype html><html lang="bn"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>PayHub API ডকুমেন্টেশন</title>
+<link href="https://fonts.googleapis.com/css2?family=Hind+Siliguri:wght@400;600;700&display=swap" rel="stylesheet">
+<style>body{font-family:'Hind Siliguri',system-ui,sans-serif;max-width:900px;margin:0 auto;padding:24px 18px 80px;color:#0f172a;line-height:1.75}
+h1{color:#0f766e}h2{border-top:1px solid #e2e8f0;padding-top:18px;margin-top:32px}code{background:#f1f5f9;padding:1px 6px;border-radius:5px}
+pre{background:#0f172a;color:#e2e8f0;padding:14px;border-radius:10px;overflow:auto;font-size:13px;line-height:1.55}table{border-collapse:collapse;width:100%}td,th{border:1px solid #e2e8f0;padding:6px 9px;text-align:left;font-size:14px}
+.note{background:#ecfdf5;border-left:4px solid #0f766e;padding:10px 14px;border-radius:8px}</style></head><body>
+<h1>PayHub API</h1>
+<p class="note">PayHub টাকা নিজের কাছে রাখে না। প্রতিটা পেমেন্ট সরাসরি আপনার নিজের bKash / Nagad / SSLCOMMERZ / aamarPay / shurjoPay মার্চেন্ট অ্যাকাউন্টে বা ব্যাংকে জমা হয়। PayHub শুধু সব মাধ্যম এক জায়গায় এনে যাচাই, হিসাব ও নোটিফিকেশন সামলায়।</p>
+<p><b>API ঠিকানা:</b> <code>__API_URL__</code> · <b>চেকআউট পেজ:</b> <code>__PUBLIC_URL__/c/{payment_id}</code></p>
+
+<h2>প্রমাণীকরণ</h2>
+<p>ড্যাশবোর্ড → API Key থেকে key নিন। <code>sk_test_…</code> = স্যান্ডবক্স, <code>sk_live_…</code> = আসল টাকা। প্রতিটা অনুরোধে হেডার দিন:</p>
+<pre>Authorization: Bearer sk_live_YOUR_SECRET_KEY</pre>
+<p>Secret key কখনো ব্রাউজার, মোবাইল অ্যাপ বা পাবলিক কোডে রাখবেন না।</p>
+
+<h2>১. পেমেন্ট তৈরি — <code>POST /v1/payments</code></h2>
+<table><tr><th>ফিল্ড</th><th>বাধ্যতামূলক</th><th>বর্ণনা</th></tr>
+<tr><td>amount</td><td>হ্যাঁ</td><td>টাকায় (যেমন 1250.50), ১ – ৫,০০,০০০</td></tr>
+<tr><td>order_id</td><td>হ্যাঁ</td><td>আপনার অর্ডার নম্বর (≤৬৪)</td></tr>
+<tr><td>success_url</td><td>হ্যাঁ</td><td>পেমেন্ট শেষে কাস্টমার যেখানে ফিরবে। ডোমেইন অবশ্যই Allowed domains-এ থাকতে হবে।</td></tr>
+<tr><td>cancel_url</td><td>না</td><td>বাতিল করলে যেখানে ফিরবে</td></tr>
+<tr><td>customer</td><td>না</td><td>{name, phone, email, address, city}</td></tr>
+<tr><td>description, metadata</td><td>না</td><td>নিজের কাজের তথ্য</td></tr></table>
+<p><code>Idempotency-Key</code> হেডার দিলে একই অর্ডারের জন্য দুবার পেমেন্ট তৈরি হবে না (অর্ডার নম্বর দিন)।</p>
+<pre>curl __API_URL__/v1/payments \
+  -H "Authorization: Bearer sk_test_…" -H "Content-Type: application/json" -H "Idempotency-Key: A1001" \
+  -d '{"amount":1250,"order_id":"A1001","success_url":"https://shop.com/thanks","cancel_url":"https://shop.com/cart",
+       "customer":{"name":"Rahim","phone":"01712345678"}}'
+
+→ 201 { "id":"pay_…", "status":"created", "amount":1250, "checkout_url":"__PUBLIC_URL__/c/pay_…", … }</pre>
+<p>কাস্টমারকে <code>checkout_url</code>-এ পাঠান। সেখানে সে bKash, Nagad, কার্ড/ব্যাংক বা সেন্ড মানি বেছে নেবে।</p>
+
+<h2>২. কাস্টমার ফিরে এলে</h2>
+<p><code>success_url?payment_id=pay_…&order_id=A1001&status=paid</code> — এই প্যারামিটার বিশ্বাস করবেন না; সবসময় সার্ভার থেকে যাচাই করুন:</p>
+<pre>GET /v1/payments/pay_…      → { "status":"paid", "amount":1250, "transaction_id":"…", "method":"bkash" }
+GET /v1/payments?order_id=A1001</pre>
+<table><tr><th>status</th><th>মানে</th></tr><tr><td>created</td><td>লিংক তৈরি, কাস্টমার এখনো শুরু করেনি</td></tr><tr><td>pending</td><td>গেটওয়েতে আছে</td></tr><tr><td>verifying</td><td>সেন্ড মানি TrxID দিয়েছে, যাচাই বাকি</td></tr>
+<tr><td><b>paid</b></td><td>টাকা পাওয়া গেছে ✅ — শুধু এটাতেই অর্ডার কনফার্ম করুন</td></tr><tr><td>failed / cancelled / expired</td><td>হয়নি</td></tr><tr><td>refunded / partially_refunded</td><td>রিফান্ড হয়েছে</td></tr></table>
+
+<h2>৩. Webhook</h2>
+<p>ড্যাশবোর্ডে Webhook URL দিন। ইভেন্ট: <code>payment.paid</code>, <code>payment.verifying</code>, <code>payment.failed</code>, <code>payment.cancelled</code>, <code>payment.refunded</code>। ব্যর্থ হলে ১ মি, ৫ মি, ১৫ মি, ১ ঘ, ৬ ঘ, ২৪ ঘণ্টা পর আবার পাঠানো হয়। একই ইভেন্ট দুবার আসতে পারে — <code>data.id</code> দিয়ে ডুপ্লিকেট এড়ান।</p>
+<pre>X-PayHub-Signature: t=1764150000,v1=5f2c…
+signature = HMAC_SHA256(webhook_secret, t + "." + raw_body)   // hex
+// ৫ মিনিটের বেশি পুরনো t বাতিল করুন</pre>
+<pre>// Node.js
+const crypto = require('crypto');
+function verify(raw, header, secret) {
+  const m = Object.fromEntries(header.split(',').map(x => x.split('=')));
+  if (Math.abs(Date.now()/1000 - m.t) > 300) return false;
+  const sig = crypto.createHmac('sha256', secret).update(m.t + '.' + raw).digest('hex');
+  return crypto.timingSafeEqual(Buffer.from(sig), Buffer.from(m.v1));
+}</pre>
+<pre>// PHP
+function payhub_verify($raw, $header, $secret) {
+  parse_str(str_replace(',', '&', $header), $m);
+  if (abs(time() - (int)$m['t']) > 300) return false;
+  return hash_equals(hash_hmac('sha256', $m['t'] . '.' . $raw, $secret), $m['v1']);
+}</pre>
+
+<h2>৪. রিফান্ড — <code>POST /v1/payments/{id}/refund</code></h2>
+<pre>{ "amount": 500, "reason": "customer request" }        // amount না দিলে বাকি পুরোটা
+{ "amount": 500, "record_only": true }                  // টাকা নিজে ফেরত দিয়েছেন, শুধু রেকর্ড</pre>
+<p>bKash ও SSLCOMMERZ গেটওয়ে দিয়ে সরাসরি রিফান্ড হয়। অন্যগুলোতে তাদের প্যানেল থেকে ফেরত দিয়ে <code>record_only</code> দিন।</p>
+
+<h2>৫. চালু মাধ্যম — <code>GET /v1/methods</code></h2>
+
+<h2 id="sdk">৬. প্লাগইন ও SDK</h2>
+<ul><li><a href="/app/payhub-woocommerce.zip">WooCommerce প্লাগইন</a> — WordPress → Plugins → Add New → Upload। Settings-এ API key ও Webhook secret দিন।</li>
+<li><a href="/app/payhub-php.php">PHP ক্লায়েন্ট</a> · <a href="/app/payhub-node.mjs">Node.js ক্লায়েন্ট</a></li>
+<li>ব্রাউজার হেল্পার: <code>&lt;script src="__PUBLIC_URL__/sdk.js"&gt;&lt;/script&gt;</code></li>
+<li><a href="/app/payhub-sms.apk">PayHub SMS অ্যাপ (Android)</a> — সেন্ড মানি অটো-যাচাইয়ের জন্য</li></ul>
+
+<h2>৭. টেস্ট মোড</h2>
+<p><code>sk_test_</code> key দিয়ে সব কিছু স্যান্ডবক্সে চলে। নিজের স্যান্ডবক্স তথ্য না দিলে SSLCOMMERZ, aamarPay ও shurjoPay-এর পাবলিক স্যান্ডবক্স ব্যবহার হয়। bKash ও Nagad-এর স্যান্ডবক্স তাদের কাছ থেকে নিতে হয় — ওরা আপনার ডোমেইন whitelist করে দেয়।</p>
+
+<h2>নিরাপত্তা</h2>
+<ul><li>সব গেটওয়ে key AES-256-GCM দিয়ে এনক্রিপ্টেড; API key শুধু হ্যাশ করে রাখা।</li><li>প্রতিটা পেমেন্ট গেটওয়ে থেকে সার্ভার-টু-সার্ভার আবার যাচাই — ব্রাউজারের "success" কখনো বিশ্বাস করা হয় না; পরিমাণ কম হলে বাতিল।</li>
+<li>একই TrxID দুবার ব্যবহার করা যায় না।</li><li>ড্যাশবোর্ডে 2FA, লগইন লক, অডিট লগ, rate limit।</li><li>SMS অ্যাপের প্রতিটা অনুরোধ HMAC-স্বাক্ষরিত, ৫ মিনিটের বেশি পুরনো হলে বাতিল।</li></ul>
+</body></html>

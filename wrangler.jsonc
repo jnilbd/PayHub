@@ -1,0 +1,17 @@
+{
+  "name": "payhub",
+  "main": "src/index.js",
+  "compatibility_date": "2026-11-01",
+  "workers_dev": true,
+  "routes": [{ "pattern": "pay.techsaeed.com", "custom_domain": true }],
+  "assets": { "directory": "./public" },
+  "triggers": { "crons": ["* * * * *"] },
+  "rules": [{ "type": "Text", "globs": ["**/*.html", "**/*.txt"], "fallthrough": true }],
+  "d1_databases": [{ "binding": "DB", "database_name": "payhub", "database_id": "ee57529b-86df-4c1a-a477-d6a038afa252" }],
+  "vars": {
+    "PUBLIC_URL": "https://pay.techsaeed.com",
+    "API_URL": "https://payhub.jnilbd.workers.dev"
+  },
+  "observability": { "enabled": true }
+  // secrets: MASTER_KEY (base64 32 bytes), SETUP_TOKEN
+}

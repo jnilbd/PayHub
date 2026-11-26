@@ -1,0 +1,613 @@
+// PayHub — legal payment orchestration hub. Money always settles directly into each merchant's own
+// bKash / Nagad / SSLCOMMERZ / aamarPay / shurjoPay / bank account. PayHub never holds funds.
+import { PROVIDERS, UPCOMING } from './providers/index.js';
+import { CHANNELS } from './providers/manual.js';
+import { sha256, rand, id as newId, seal, open, hashPassword, checkPassword, newTotpSecret, checkTotp, hmacHex, safeEq } from './crypto.js';
+import { now, one, all, run, FINAL, rowToPayment, publicPayment, event, audit, providerCfg, enabledMethods, finalize, queueWebhook, deliverOne, tryMatchManual, newWebhookSecret } from './core.js';
+import { parseSms } from './sms.js';
+import { checkoutPage, resultPage } from './ui/checkout.js';
+import DASHBOARD from './ui/dashboard.html';
+import SDK from './ui/sdk.js.txt';
+import DOCS from './ui/docs.html';
+
+const PAY_TTL = 30 * 60 * 1000; // checkout link lifetime
+const SESSION_TTL = 12 * 3600 * 1000;
+
+// ---------------- responses & helpers ----------------
+const SEC = {
+  'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'no-referrer', 'X-Frame-Options': 'DENY',
+  'Strict-Transport-Security': 'max-age=31536000; includeSubDomains', 'Permissions-Policy': 'camera=(), microphone=(), geolocation=()',
+};
+const J = (data, status = 200, extra = {}) => new Response(JSON.stringify(data), { status, headers: { 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store', ...SEC, ...extra } });
+const E = (msg, status = 400, code) => J({ error: msg, code: code || 'error' }, status);
+function html(body, nonce, extraCsp = '') {
+  return new Response(body, { headers: {
+    'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', ...SEC,
+    'Content-Security-Policy': `default-src 'self'; script-src 'self' 'nonce-${nonce}'; style-src 'self' 'unsafe-inline' https://fonts.googleapis.com; font-src https://fonts.gstatic.com; img-src 'self' https: data:; connect-src 'self'; form-action 'self' https:; frame-ancestors 'none'; base-uri 'none'${extraCsp}`,
+  } });
+}
+const redirect = (url, status = 302) => new Response(null, { status, headers: { Location: url, ...SEC } });
+const ipOf = (req) => req.headers.get('CF-Connecting-IP') || '0.0.0.0';
+const cookie = (req, name) => (req.headers.get('Cookie') || '').split(/;\s*/).map((c) => c.split('=')).find(([k]) => k === name)?.[1];
+async function body(req) {
+  const ct = req.headers.get('Content-Type') || '';
+  if (ct.includes('application/json')) return req.json().catch(() => ({}));
+  if (ct.includes('form')) { const f = await req.formData(); return Object.fromEntries([...f.entries()].map(([k, v]) => [k, String(v)])); }
+  return {};
+}
+const toPoisha = (v) => { const n = Number(v); return Number.isFinite(n) ? Math.round(n * 100) : NaN; };
+function hostOf(u) { try { const x = new URL(u); return x.protocol === 'https:' || x.hostname === 'localhost' ? x.hostname : null; } catch { return null; } }
+function hostAllowed(merchant, u) {
+  const h = hostOf(u); if (!h) return false;
+  const list = JSON.parse(merchant.allowed_hosts || '[]');
+  return list.some((a) => h === a || h.endsWith('.' + a));
+}
+function addQuery(u, q) { const x = new URL(u); for (const [k, v] of Object.entries(q)) x.searchParams.set(k, v); return x.toString(); }
+
+// Fixed-window rate limiter in D1.
+async function limited(env, key, max, windowSec) {
+  const t = now();
+  const r = await env.DB.prepare(`INSERT INTO hits(k,n,reset) VALUES(?,1,?) ON CONFLICT(k) DO UPDATE SET
+    n = CASE WHEN reset < ? THEN 1 ELSE n+1 END, reset = CASE WHEN reset < ? THEN ? ELSE reset END RETURNING n`)
+    .bind(key, t + windowSec * 1000, t, t, t + windowSec * 1000).first();
+  return r.n > max;
+}
+
+// ---------------- auth ----------------
+async function apiAuth(env, req) {
+  const h = req.headers.get('Authorization') || '';
+  const key = h.startsWith('Bearer ') ? h.slice(7).trim() : '';
+  if (!/^sk_(test|live)_[A-Za-z0-9]{32}$/.test(key)) return null;
+  const k = await one(env, 'SELECT * FROM api_keys WHERE key_hash=? AND revoked=0', await sha256(key));
+  if (!k) return null;
+  const m = await one(env, "SELECT * FROM merchants WHERE id=? AND status='active'", k.merchant_id);
+  if (!m) return null;
+  await run(env, 'UPDATE api_keys SET last_used=? WHERE id=?', now(), k.id);
+  return { key: k, merchant: m, mode: k.mode };
+}
+async function sessionUser(env, req) {
+  const tok = cookie(req, 'ph_s');
+  if (!tok) return null;
+  const s = await one(env, 'SELECT * FROM sessions WHERE token_hash=? AND expires>?', await sha256(tok), now());
+  if (!s) return null;
+  return one(env, 'SELECT id,email,name,role,merchant_id,totp_secret IS NOT NULL AS totp FROM users WHERE id=?', s.user_id);
+}
+const canSee = (u, merchantId) => u && (u.role === 'owner' || u.merchant_id === merchantId);
+
+// ---------------- payments ----------------
+async function loadPayment(env, pid) { return rowToPayment(await one(env, 'SELECT * FROM payments WHERE id=?', pid)); }
+const urlsFor = (env, provider, pid) => ({ callback: `${env.PUBLIC_URL}/cb/${provider}/${pid}`, ipn: `${env.API_URL}/ipn/${provider}/${pid}` });
+function returnUrl(p) {
+  const ok = FINAL.includes(p.status);
+  const base = ok ? p.success_url : p.cancel_url || p.success_url;
+  return base ? addQuery(base, { payment_id: p.id, order_id: p.order_id, status: p.status }) : null;
+}
+
+async function createPayment(env, auth, b, idem) {
+  const m = auth.merchant;
+  const amount = toPoisha(b.amount);
+  if (!Number.isInteger(amount) || amount < 100 || amount > 50000000) return E('amount 1 থেকে 5,00,000 টাকার মধ্যে হতে হবে', 422, 'invalid_amount');
+  if ((b.currency || 'BDT').toUpperCase() !== 'BDT') return E('এখন শুধু BDT সাপোর্টেড', 422, 'invalid_currency');
+  const orderId = String(b.order_id || '').trim();
+  if (!orderId || orderId.length > 64) return E('order_id দরকার (সর্বোচ্চ ৬৪ অক্ষর)', 422, 'invalid_order_id');
+  for (const k of ['success_url', 'cancel_url']) if (b[k] && !hostAllowed(m, b[k])) return E(`${k} এর ডোমেইন অনুমোদিত নয় — ড্যাশবোর্ডে Allowed domains-এ যোগ করুন`, 422, 'url_not_allowed');
+  if (!b.success_url) return E('success_url দরকার', 422, 'missing_success_url');
+  if (idem) {
+    const ex = await one(env, 'SELECT * FROM payments WHERE merchant_id=? AND idem_key=?', m.id, idem);
+    if (ex) return J({ ...publicPayment(rowToPayment(ex)), checkout_url: `${env.PUBLIC_URL}/c/${ex.id}` });
+  }
+  const c = b.customer || {};
+  const customer = { name: String(c.name || '').slice(0, 80), phone: String(c.phone || '').replace(/[^\d+]/g, '').slice(0, 15), email: String(c.email || '').slice(0, 120), address: String(c.address || '').slice(0, 200), city: String(c.city || '').slice(0, 60) };
+  const meta = b.metadata && typeof b.metadata === 'object' ? JSON.stringify(b.metadata).slice(0, 2000) : '{}';
+  const pid = newId('pay'), t = now();
+  await run(env, `INSERT INTO payments(id,merchant_id,mode,order_id,amount,currency,status,customer,description,metadata,success_url,cancel_url,idem_key,expires,created,updated)
+    VALUES(?,?,?,?,?,'BDT','created',?,?,?,?,?,?,?,?,?)`, pid, m.id, auth.mode, orderId, amount, JSON.stringify(customer),
+    String(b.description || '').slice(0, 200) || null, meta, b.success_url, b.cancel_url || null, idem || null, t + PAY_TTL, t, t);
+  const p = await loadPayment(env, pid);
+  await event(env, p, 'payment.created', { by: auth.key.prefix });
+  return J({ ...publicPayment(p), checkout_url: `${env.PUBLIC_URL}/c/${pid}` }, 201);
+}
+
+async function startProvider(env, req, p, method) {
+  if (method === 'manual') return E('ভুল মাধ্যম');
+  const P = PROVIDERS[method];
+  if (!P) return E('এই মাধ্যম পাওয়া যায়নি');
+  const c = await providerCfg(env, p.merchant_id, method, p.mode);
+  if (!c.enabled) return E('এই মাধ্যম এখন বন্ধ আছে');
+  try {
+    const r = await P.create({ cfg: c.cfg, test: p.mode === 'test', payment: p, urls: urlsFor(env, method, p.id), ip: ipOf(req) });
+    await run(env, "UPDATE payments SET status='pending', method=?, provider_ref=?, updated=? WHERE id=?", method, r.ref, now(), p.id);
+    await event(env, p, 'checkout.started', { method });
+    return J({ redirect: r.redirect });
+  } catch (e) {
+    await event(env, p, 'checkout.error', { method, error: String(e.message).slice(0, 300) });
+    return E('এই মুহূর্তে ' + P.name + ' চালু করা যাচ্ছে না। অন্য মাধ্যম চেষ্টা করুন।', 502);
+  }
+}
+
+async function submitManual(env, ctx, p, b) {
+  const channel = String(b.channel || '');
+  if (!CHANNELS[channel]) return E('মাধ্যম ঠিক নেই');
+  const trx = String(b.trx || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+  const sender = String(b.sender || '').replace(/[^\d]/g, '').slice(-11);
+  if (trx.length < 6 || trx.length > 20) return E('TrxID ঠিক নেই');
+  const c = await providerCfg(env, p.merchant_id, 'manual', p.mode);
+  if (!c.enabled) return E('ম্যানুয়াল পেমেন্ট বন্ধ আছে');
+  const used = await one(env, "SELECT id FROM payments WHERE merchant_id=? AND id<>? AND status NOT IN ('failed','cancelled','expired') AND (provider_trx=? OR json_extract(manual,'$.trx')=?)", p.merchant_id, p.id, `${channel}:${trx}`, trx);
+  if (used) return E('এই TrxID আগে ব্যবহার হয়েছে');
+  const manual = { channel, trx, sender, at: now() };
+  await run(env, "UPDATE payments SET status='verifying', method='manual', manual=?, updated=? WHERE id=?", JSON.stringify(manual), now(), p.id);
+  p = await loadPayment(env, p.id);
+  await event(env, p, 'manual.submitted', manual);
+  await tryMatchManual(env, ctx, p);
+  p = await loadPayment(env, p.id);
+  if (p.status === 'verifying') {
+    const m = await one(env, 'SELECT * FROM merchants WHERE id=?', p.merchant_id);
+    if (m.webhook_url) await queueWebhook(env, ctx, p, 'payment.verifying');
+  }
+  return J({ status: p.status, return_url: returnUrl(p) });
+}
+
+async function handleReturn(env, ctx, req, provider, pid, isIpn) {
+  const url = new URL(req.url);
+  const p = await loadPayment(env, pid);
+  if (!p || p.method !== provider) return isIpn ? E('not found', 404) : html(resultPage({ title: 'পেমেন্ট পাওয়া যায়নি', text: '', nonce: rand(16) }), rand(16));
+  const P = PROVIDERS[provider];
+  const post = req.method === 'POST' ? await body(req) : {};
+  let st = p.status;
+  if (!FINAL.includes(p.status)) {
+    const c = await providerCfg(env, p.merchant_id, provider, p.mode);
+    const ctxp = { cfg: c.cfg, test: p.mode === 'test', payment: p };
+    try {
+      const res = isIpn ? (P.ipn ? await P.ipn(ctxp, post) : await P.query(ctxp)) : await P.callback(ctxp, url, post);
+      st = await finalize(env, ctx, p, res, isIpn ? 'ipn' : 'return');
+    } catch (e) { await event(env, p, 'verify.error', { error: String(e.message).slice(0, 300) }); }
+  }
+  if (isIpn) return J({ ok: true });
+  const np = await loadPayment(env, pid);
+  const back = returnUrl(np);
+  const nonce = rand(16);
+  if (np.status === 'paid') return back ? redirect(back, 303) : html(resultPage({ title: 'পেমেন্ট সফল', text: 'ধন্যবাদ!', ok: true, nonce }), nonce);
+  if (np.status === 'pending' || np.status === 'created') return html(resultPage({ title: 'পেমেন্ট যাচাই হচ্ছে', text: 'কয়েক মিনিটের মধ্যে নিশ্চিত হবে।', back, nonce }), nonce);
+  // failed/cancelled: back to checkout so the customer can try another method
+  if (!FINAL.includes(np.status) && np.expires > now()) {
+    await run(env, "UPDATE payments SET status='created', method=NULL, provider_ref=NULL, updated=? WHERE id=? AND status IN ('failed','cancelled')", now(), pid);
+    return redirect(`${env.PUBLIC_URL}/c/${pid}?r=${st}`, 303);
+  }
+  return back ? redirect(back, 303) : html(resultPage({ title: 'পেমেন্ট হয়নি', text: '', nonce }), nonce);
+}
+
+// ---------------- device (SMS app) ----------------
+async function deviceAuth(env, req, raw) {
+  const dev = req.headers.get('X-Device') || '', ts = +(req.headers.get('X-Time') || 0), sig = req.headers.get('X-Sig') || '';
+  if (!dev || Math.abs(now() - ts) > 5 * 60 * 1000) return null;
+  const d = await one(env, 'SELECT * FROM devices WHERE id=? AND revoked=0 AND paired=1', dev);
+  if (!d) return null;
+  const secret = await open(env, d.secret);
+  if (!safeEq(await hmacHex(secret, `${ts}.${raw}`), sig)) return null;
+  await run(env, 'UPDATE devices SET last_seen=? WHERE id=?', now(), d.id);
+  return d;
+}
+
+// ---------------- dashboard API ----------------
+async function dashApi(env, ctx, req, url, p) {
+  const ip = ipOf(req);
+  const method = req.method;
+  if (method !== 'GET') { // CSRF: same-origin JSON only
+    const o = req.headers.get('Origin');
+    if (o && new URL(o).host !== url.host) return E('forbidden', 403);
+    if (!(req.headers.get('Content-Type') || '').includes('application/json') && method !== 'DELETE') return E('json only', 415);
+  }
+  const b = method === 'GET' || method === 'DELETE' ? {} : await body(req);
+
+  if (p === '/api/setup' && method === 'POST') {
+    if (await one(env, "SELECT id FROM users WHERE role='owner'")) return E('সেটআপ আগেই হয়ে গেছে', 409);
+    if (!env.SETUP_TOKEN || !safeEq(b.token, env.SETUP_TOKEN)) return E('ভুল সেটআপ টোকেন', 403);
+    if (String(b.password || '').length < 10) return E('পাসওয়ার্ড কমপক্ষে ১০ অক্ষর');
+    const uid = newId('usr');
+    await run(env, "INSERT INTO users(id,email,name,pass_hash,role,created) VALUES(?,?,?,?,'owner',?)", uid, String(b.email).toLowerCase().trim(), b.name || 'Owner', await hashPassword(b.password), now());
+    await audit(env, { id: uid }, null, 'setup', null, ip);
+    return J({ ok: true });
+  }
+  if (p === '/api/status' && method === 'GET') return J({ setup: !!(await one(env, "SELECT id FROM users WHERE role='owner'")) });
+
+  if (p === '/api/login' && method === 'POST') {
+    if (await limited(env, 'login:' + ip, 15, 900)) return E('অনেকবার চেষ্টা হয়েছে, ১৫ মিনিট পর আবার চেষ্টা করুন', 429);
+    const u = await one(env, 'SELECT * FROM users WHERE email=?', String(b.email || '').toLowerCase().trim());
+    if (!u) { await checkPassword('x', 'pbkdf2$1000$AAAA$AAAA').catch(() => {}); return E('ইমেইল বা পাসওয়ার্ড ভুল', 401); }
+    if (u.locked_until > now()) return E('অ্যাকাউন্ট সাময়িক লক — পরে চেষ্টা করুন', 423);
+    if (!(await checkPassword(String(b.password || ''), u.pass_hash))) {
+      const f = u.failed + 1;
+      await run(env, 'UPDATE users SET failed=?, locked_until=? WHERE id=?', f >= 6 ? 0 : f, f >= 6 ? now() + 15 * 60 * 1000 : 0, u.id);
+      await audit(env, u, u.merchant_id, 'login.fail', null, ip);
+      return E('ইমেইল বা পাসওয়ার্ড ভুল', 401);
+    }
+    if (u.totp_secret) {
+      if (!b.totp) return J({ need_totp: true });
+      if (!(await checkTotp(await open(env, u.totp_secret), b.totp))) return E('২-ধাপের কোড ভুল', 401);
+    }
+    await run(env, 'UPDATE users SET failed=0, locked_until=0 WHERE id=?', u.id);
+    const tok = rand(40);
+    await run(env, 'INSERT INTO sessions(token_hash,user_id,expires,ip,ua) VALUES(?,?,?,?,?)', await sha256(tok), u.id, now() + SESSION_TTL, ip, (req.headers.get('User-Agent') || '').slice(0, 200));
+    await audit(env, u, u.merchant_id, 'login', null, ip);
+    return J({ ok: true }, 200, { 'Set-Cookie': `ph_s=${tok}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${SESSION_TTL / 1000}` });
+  }
+
+  const u = await sessionUser(env, req);
+  if (!u) return E('লগইন করুন', 401, 'unauthenticated');
+  const owner = u.role === 'owner';
+  const mustSee = (mid) => { if (!canSee(u, mid)) throw Object.assign(new Error('forbidden'), { status: 403 }); };
+  const seg = p.split('/').filter(Boolean); // ['api', ...]
+
+  if (p === '/api/logout') { await run(env, 'DELETE FROM sessions WHERE token_hash=?', await sha256(cookie(req, 'ph_s'))); return J({ ok: true }, 200, { 'Set-Cookie': 'ph_s=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Strict' }); }
+  if (p === '/api/me') return J({ user: u, providers: Object.values(PROVIDERS).map((x) => ({ id: x.id, name: x.name, kind: x.kind, fields: x.fields, sandbox: !!x.sandbox })), upcoming: UPCOMING, channels: CHANNELS, api_url: env.API_URL, public_url: env.PUBLIC_URL });
+  if (p === '/api/me/password' && method === 'POST') {
+    const full = await one(env, 'SELECT * FROM users WHERE id=?', u.id);
+    if (!(await checkPassword(String(b.old || ''), full.pass_hash))) return E('পুরনো পাসওয়ার্ড ভুল', 403);
+    if (String(b.new || '').length < 10) return E('নতুন পাসওয়ার্ড কমপক্ষে ১০ অক্ষর');
+    await run(env, 'UPDATE users SET pass_hash=? WHERE id=?', await hashPassword(b.new), u.id);
+    await run(env, 'DELETE FROM sessions WHERE user_id=? AND token_hash<>?', u.id, await sha256(cookie(req, 'ph_s')));
+    await audit(env, u, u.merchant_id, 'password.change', null, ip);
+    return J({ ok: true });
+  }
+  if (p === '/api/me/totp/start' && method === 'POST') {
+    const s = newTotpSecret();
+    await run(env, "INSERT OR REPLACE INTO settings(k,v) VALUES(?,?)", 'totp_pending:' + u.id, await seal(env, s));
+    return J({ secret: s, uri: `otpauth://totp/PayHub:${encodeURIComponent(u.email)}?secret=${s}&issuer=PayHub` });
+  }
+  if (p === '/api/me/totp/enable' && method === 'POST') {
+    const r = await one(env, 'SELECT v FROM settings WHERE k=?', 'totp_pending:' + u.id);
+    if (!r) return E('আগে কোড তৈরি করুন');
+    const s = await open(env, r.v);
+    if (!(await checkTotp(s, b.code))) return E('কোড মেলেনি');
+    await run(env, 'UPDATE users SET totp_secret=? WHERE id=?', await seal(env, s), u.id);
+    await run(env, 'DELETE FROM settings WHERE k=?', 'totp_pending:' + u.id);
+    await audit(env, u, u.merchant_id, 'totp.enable', null, ip);
+    return J({ ok: true });
+  }
+
+  // Merchants
+  if (p === '/api/merchants' && method === 'GET') {
+    const rows = owner ? await all(env, 'SELECT * FROM merchants ORDER BY created DESC') : await all(env, 'SELECT * FROM merchants WHERE id=?', u.merchant_id);
+    return J(rows.map(({ webhook_secret, ...m }) => ({ ...m, allowed_hosts: JSON.parse(m.allowed_hosts || '[]') })));
+  }
+  if (p === '/api/merchants' && method === 'POST') {
+    if (!owner) return E('শুধু মালিক নতুন মার্চেন্ট তৈরি করতে পারে', 403);
+    if (!String(b.name || '').trim()) return E('নাম দিন');
+    const mid = newId('mer'), ws = await newWebhookSecret(env);
+    const hosts = [...new Set(String(b.allowed_hosts || '').split(/[\s,]+/).map((h) => h.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '')).filter(Boolean))];
+    await run(env, 'INSERT INTO merchants(id,name,site_url,allowed_hosts,webhook_url,webhook_secret,logo_url,brand_color,created) VALUES(?,?,?,?,?,?,?,?,?)',
+      mid, String(b.name).trim(), b.site_url || null, JSON.stringify(hosts), b.webhook_url || null, ws.sealed, b.logo_url || null, b.brand_color || '#0f766e', now());
+    await audit(env, u, mid, 'merchant.create', b.name, ip);
+    return J({ id: mid, webhook_secret: ws.raw }, 201);
+  }
+  if (seg[1] === 'merchants' && seg[2]) {
+    const mid = seg[2]; mustSee(mid);
+    const m = await one(env, 'SELECT * FROM merchants WHERE id=?', mid);
+    if (!m) return E('পাওয়া যায়নি', 404);
+    if (seg.length === 3 && method === 'PATCH') {
+      const f = {};
+      for (const k of ['name', 'site_url', 'webhook_url', 'logo_url', 'brand_color']) if (k in b) f[k] = b[k] ? String(b[k]).slice(0, 300) : null;
+      if ('allowed_hosts' in b) f.allowed_hosts = JSON.stringify([...new Set((Array.isArray(b.allowed_hosts) ? b.allowed_hosts : String(b.allowed_hosts).split(/[\s,]+/)).map((h) => String(h).trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '')).filter(Boolean))]);
+      if (owner && 'status' in b) f.status = b.status === 'suspended' ? 'suspended' : 'active';
+      if (f.webhook_url && !/^https:\/\//.test(f.webhook_url)) return E('webhook URL https হতে হবে');
+      const keys = Object.keys(f);
+      if (keys.length) await run(env, `UPDATE merchants SET ${keys.map((k) => k + '=?').join(',')} WHERE id=?`, ...keys.map((k) => f[k]), mid);
+      await audit(env, u, mid, 'merchant.update', keys.join(','), ip);
+      return J({ ok: true });
+    }
+    if (seg[3] === 'webhook-secret' && method === 'POST') {
+      const ws = await newWebhookSecret(env);
+      await run(env, 'UPDATE merchants SET webhook_secret=? WHERE id=?', ws.sealed, mid);
+      await audit(env, u, mid, 'webhook.rotate', null, ip);
+      return J({ webhook_secret: ws.raw });
+    }
+    if (seg[3] === 'webhook-test' && method === 'POST') {
+      if (!m.webhook_url) return E('আগে Webhook URL দিন');
+      await queueWebhook(env, ctx, { id: 'pay_test_webhook', merchant_id: mid, mode: 'test', order_id: 'TEST', amount: 100, currency: 'BDT', status: 'paid', method: 'test', provider_trx: 'TEST', refunded: 0, customer: {}, description: 'Webhook test', metadata: {}, created: now(), expires: now(), paid_at: now() }, 'webhook.test');
+      return J({ ok: true });
+    }
+    if (seg[3] === 'keys') {
+      if (method === 'GET') return J(await all(env, 'SELECT id,mode,prefix,label,last_used,revoked,created FROM api_keys WHERE merchant_id=? ORDER BY created DESC', mid));
+      if (method === 'POST') {
+        const mode = b.mode === 'live' ? 'live' : 'test';
+        const raw = `sk_${mode}_${rand(32)}`;
+        await run(env, 'INSERT INTO api_keys(id,merchant_id,mode,prefix,key_hash,label,created) VALUES(?,?,?,?,?,?,?)', newId('key'), mid, mode, raw.slice(0, 12), await sha256(raw), String(b.label || '').slice(0, 60), now());
+        await audit(env, u, mid, 'key.create', mode, ip);
+        return J({ key: raw }, 201);
+      }
+      if (method === 'DELETE' && seg[4]) { await run(env, 'UPDATE api_keys SET revoked=1 WHERE id=? AND merchant_id=?', seg[4], mid); await audit(env, u, mid, 'key.revoke', seg[4], ip); return J({ ok: true }); }
+    }
+    if (seg[3] === 'providers') {
+      if (method === 'GET') {
+        const out = [];
+        for (const P of Object.values(PROVIDERS)) for (const mode of ['test', 'live']) {
+          const r = await one(env, 'SELECT * FROM provider_configs WHERE merchant_id=? AND provider=? AND mode=?', mid, P.id, mode);
+          const cfg = r ? (await open(env, r.config)) || {} : {};
+          const masked = {};
+          for (const [k, v] of Object.entries(cfg)) {
+            const f = P.fields.find((x) => x.k === k);
+            masked[k] = f?.secret ? (v ? '••••' + String(v).slice(-4) : '') : v;
+          }
+          out.push({ provider: P.id, mode, enabled: r ? !!r.enabled : false, configured: !!r, config: masked, demo: !r && mode === 'test' && !!P.sandbox });
+        }
+        return J(out);
+      }
+      if (method === 'PUT' && seg[4] && seg[5]) {
+        const P = PROVIDERS[seg[4]]; const mode = seg[5] === 'live' ? 'live' : 'test';
+        if (!P) return E('provider নেই', 404);
+        const prev = await one(env, 'SELECT * FROM provider_configs WHERE merchant_id=? AND provider=? AND mode=?', mid, P.id, mode);
+        const old = prev ? (await open(env, prev.config)) || {} : {};
+        let cfg;
+        if (P.id === 'manual') {
+          const ch = (Array.isArray(b.config?.channels) ? b.config.channels : []).filter((c) => CHANNELS[c.channel] && c.channel !== 'bank')
+            .map((c) => ({ channel: c.channel, number: String(c.number || '').replace(/[^\d]/g, '').slice(0, 14), type: ['personal', 'merchant', 'agent'].includes(c.type) ? c.type : 'personal', note: String(c.note || '').slice(0, 120) }));
+          const bk = b.config?.bank || {};
+          cfg = { channels: ch, bank: { bank: String(bk.bank || '').slice(0, 80), account_name: String(bk.account_name || '').slice(0, 80), account_no: String(bk.account_no || '').slice(0, 30), branch: String(bk.branch || '').slice(0, 80), routing: String(bk.routing || '').slice(0, 20) }, auto_approve_max: Math.max(0, Number(b.config?.auto_approve_max) || 0) };
+        } else {
+          cfg = {};
+          for (const f of P.fields) {
+            const v = String(b.config?.[f.k] ?? '').trim();
+            cfg[f.k] = f.secret && (v === '' || v.startsWith('••••')) ? old[f.k] || '' : v;
+          }
+        }
+        await run(env, 'INSERT INTO provider_configs(merchant_id,provider,mode,enabled,config,updated) VALUES(?,?,?,?,?,?) ON CONFLICT(merchant_id,provider,mode) DO UPDATE SET enabled=excluded.enabled, config=excluded.config, updated=excluded.updated',
+          mid, P.id, mode, b.enabled ? 1 : 0, await seal(env, cfg), now());
+        await audit(env, u, mid, 'provider.save', `${P.id}/${mode}/${b.enabled ? 'on' : 'off'}`, ip);
+        return J({ ok: true });
+      }
+    }
+    if (seg[3] === 'devices') {
+      if (method === 'GET') return J(await all(env, 'SELECT id,name,paired,last_seen,revoked,created,pair_expires FROM devices WHERE merchant_id=? ORDER BY created DESC', mid));
+      if (method === 'POST') {
+        const code = String(Math.floor(100000 + Math.random() * 900000)) + '-' + rand(4).toUpperCase();
+        const did = newId('dev');
+        await run(env, 'INSERT INTO devices(id,merchant_id,name,secret,pair_code_hash,pair_expires,created) VALUES(?,?,?,?,?,?,?)', did, mid, String(b.name || 'Phone').slice(0, 60), await seal(env, rand(48)), await sha256(code), now() + 15 * 60 * 1000, now());
+        await audit(env, u, mid, 'device.create', did, ip);
+        return J({ id: did, code, api_url: env.API_URL }, 201);
+      }
+      if (method === 'DELETE' && seg[4]) { await run(env, 'UPDATE devices SET revoked=1 WHERE id=? AND merchant_id=?', seg[4], mid); await audit(env, u, mid, 'device.revoke', seg[4], ip); return J({ ok: true }); }
+    }
+    if (seg[3] === 'users' && owner) {
+      if (method === 'GET') return J(await all(env, 'SELECT id,email,name,role,created FROM users WHERE merchant_id=?', mid));
+      if (method === 'POST') {
+        if (String(b.password || '').length < 10) return E('পাসওয়ার্ড কমপক্ষে ১০ অক্ষর');
+        try { await run(env, "INSERT INTO users(id,email,name,pass_hash,role,merchant_id,created) VALUES(?,?,?,?,'merchant',?,?)", newId('usr'), String(b.email).toLowerCase().trim(), b.name || '', await hashPassword(b.password), mid, now()); }
+        catch { return E('এই ইমেইল আগেই আছে', 409); }
+        await audit(env, u, mid, 'user.create', b.email, ip);
+        return J({ ok: true }, 201);
+      }
+    }
+  }
+
+  // Payments
+  if (p === '/api/payments' && method === 'GET') {
+    const q = url.searchParams, w = [], a = [];
+    const mid = q.get('merchant');
+    if (!owner) { w.push('merchant_id=?'); a.push(u.merchant_id); } else if (mid) { w.push('merchant_id=?'); a.push(mid); }
+    if (q.get('status')) { w.push('status=?'); a.push(q.get('status')); }
+    if (q.get('mode')) { w.push('mode=?'); a.push(q.get('mode')); }
+    if (q.get('q')) { w.push("(id=? OR order_id=? OR provider_trx LIKE ? OR json_extract(manual,'$.trx')=? OR json_extract(customer,'$.phone')=?)"); const s = q.get('q').trim(); a.push(s, s, '%' + s, s.toUpperCase(), s); }
+    if (q.get('before')) { w.push('created<?'); a.push(+q.get('before')); }
+    const rows = await all(env, `SELECT * FROM payments ${w.length ? 'WHERE ' + w.join(' AND ') : ''} ORDER BY created DESC LIMIT 50`, ...a);
+    return J(rows.map((r) => ({ ...publicPayment(rowToPayment(r)), merchant_id: r.merchant_id, manual: r.manual ? JSON.parse(r.manual) : null })));
+  }
+  if (p === '/api/stats' && method === 'GET') {
+    const mid = owner ? url.searchParams.get('merchant') : u.merchant_id;
+    const where = mid ? 'AND merchant_id=?' : '';
+    const args = mid ? [mid] : [];
+    const since = now() - 30 * 864e5;
+    const tot = await one(env, `SELECT COUNT(*) n, COALESCE(SUM(amount),0) s FROM payments WHERE status='paid' AND mode='live' AND paid_at>? ${where}`, since, ...args);
+    const today = await one(env, `SELECT COUNT(*) n, COALESCE(SUM(amount),0) s FROM payments WHERE status='paid' AND mode='live' AND paid_at>? ${where}`, now() - 864e5, ...args);
+    const verifying = await one(env, `SELECT COUNT(*) n FROM payments WHERE status='verifying' ${where}`, ...args);
+    const byMethod = await all(env, `SELECT method, COUNT(*) n, SUM(amount) s FROM payments WHERE status='paid' AND mode='live' AND paid_at>? ${where} GROUP BY method`, since, ...args);
+    const daily = await all(env, `SELECT strftime('%Y-%m-%d', paid_at/1000 + 21600, 'unixepoch') d, SUM(amount) s FROM payments WHERE status='paid' AND mode='live' AND paid_at>? ${where} GROUP BY d ORDER BY d`, since, ...args);
+    return J({ month: tot, today, verifying: verifying.n, by_method: byMethod, daily });
+  }
+  if (seg[1] === 'payments' && seg[2]) {
+    const pay = await loadPayment(env, seg[2]);
+    if (!pay) return E('পাওয়া যায়নি', 404);
+    mustSee(pay.merchant_id);
+    if (seg.length === 3 && method === 'GET') {
+      const evs = await all(env, 'SELECT type,data,created FROM events WHERE payment_id=? ORDER BY id', pay.id);
+      const hooks = await all(env, 'SELECT id,event,attempts,last_status,last_error,done,created FROM webhook_queue WHERE payment_id=? ORDER BY id', pay.id);
+      return J({ ...publicPayment(pay), merchant_id: pay.merchant_id, manual: pay.manual, provider_ref: pay.provider_ref, events: evs, webhooks: hooks });
+    }
+    if (seg[3] === 'approve' && method === 'POST') {
+      if (pay.status !== 'verifying' && pay.status !== 'pending' && pay.status !== 'created') return E('এই অবস্থায় অনুমোদন করা যায় না');
+      const trx = pay.manual ? `${pay.manual.channel}:${pay.manual.trx}` : String(b.trx || 'manual-' + rand(8));
+      await run(env, "UPDATE payments SET method=COALESCE(method,'manual') WHERE id=?", pay.id);
+      const st = await finalize(env, ctx, { ...pay, method: pay.method || 'manual' }, { status: 'paid', trx, amount: pay.amount }, 'admin:' + u.email);
+      await audit(env, u, pay.merchant_id, 'payment.approve', pay.id, ip);
+      return J({ status: st });
+    }
+    if (seg[3] === 'reject' && method === 'POST') {
+      await finalize(env, ctx, pay, { status: 'failed', note: 'rejected by ' + u.email }, 'admin');
+      await audit(env, u, pay.merchant_id, 'payment.reject', pay.id, ip);
+      return J({ ok: true });
+    }
+    if (seg[3] === 'recheck' && method === 'POST') {
+      if (pay.method === 'manual') { await tryMatchManual(env, ctx, pay); return J({ status: (await loadPayment(env, pay.id)).status }); }
+      const P = PROVIDERS[pay.method]; if (!P) return E('মাধ্যম নেই');
+      const c = await providerCfg(env, pay.merchant_id, pay.method, pay.mode);
+      const st = await finalize(env, ctx, pay, await P.query({ cfg: c.cfg, test: pay.mode === 'test', payment: pay }), 'admin-recheck');
+      return J({ status: st });
+    }
+    if (seg[3] === 'refund' && method === 'POST') return refund(env, ctx, pay, b, u, ip);
+  }
+  if (p === '/api/sms' && method === 'GET') {
+    const mid = owner ? url.searchParams.get('merchant') : u.merchant_id;
+    const rows = mid ? await all(env, 'SELECT id,channel,sender,amount,trx,payer,received_at,matched_payment,created FROM sms_inbox WHERE merchant_id=? ORDER BY id DESC LIMIT 100', mid)
+      : await all(env, 'SELECT id,merchant_id,channel,sender,amount,trx,payer,received_at,matched_payment,created FROM sms_inbox ORDER BY id DESC LIMIT 100');
+    return J(rows);
+  }
+  if (p === '/api/webhooks' && method === 'GET') {
+    const mid = owner ? url.searchParams.get('merchant') : u.merchant_id;
+    return J(mid ? await all(env, 'SELECT id,payment_id,event,attempts,last_status,last_error,done,created FROM webhook_queue WHERE merchant_id=? ORDER BY id DESC LIMIT 100', mid)
+      : await all(env, 'SELECT id,merchant_id,payment_id,event,attempts,last_status,last_error,done,created FROM webhook_queue ORDER BY id DESC LIMIT 100'));
+  }
+  if (seg[1] === 'webhooks' && seg[3] === 'retry' && method === 'POST') {
+    const w = await one(env, 'SELECT * FROM webhook_queue WHERE id=?', +seg[2]);
+    if (!w) return E('নেই', 404); mustSee(w.merchant_id);
+    await run(env, 'UPDATE webhook_queue SET done=0, next_at=? WHERE id=?', now(), w.id);
+    await deliverOne(env, w.id);
+    return J(await one(env, 'SELECT attempts,last_status,last_error,done FROM webhook_queue WHERE id=?', w.id));
+  }
+  if (p === '/api/audit' && method === 'GET') {
+    return J(owner ? await all(env, 'SELECT * FROM audit ORDER BY id DESC LIMIT 200') : await all(env, 'SELECT * FROM audit WHERE merchant_id=? ORDER BY id DESC LIMIT 200', u.merchant_id));
+  }
+  return E('not found', 404);
+}
+
+async function refund(env, ctx, pay, b, u, ip) {
+  if (!['paid', 'partially_refunded'].includes(pay.status)) return E('শুধু সফল পেমেন্ট রিফান্ড করা যায়');
+  const amount = b.amount ? toPoisha(b.amount) : pay.amount - pay.refunded;
+  if (!(amount > 0) || amount > pay.amount - pay.refunded) return E('রিফান্ডের পরিমাণ ঠিক নেই');
+  let ref = null, viaGateway = false;
+  if (!b.record_only) {
+    const P = PROVIDERS[pay.method];
+    const c = await providerCfg(env, pay.merchant_id, pay.method, pay.mode);
+    try { const r = await P.refund({ cfg: c.cfg, test: pay.mode === 'test', payment: pay }, amount, b.reason); ref = r.ref; viaGateway = true; }
+    catch (e) { return E(String(e.message), 422, 'refund_unsupported'); }
+  }
+  const refunded = pay.refunded + amount;
+  const status = refunded >= pay.amount ? 'refunded' : 'partially_refunded';
+  const r = await env.DB.prepare('UPDATE payments SET refunded=?, status=?, updated=? WHERE id=? AND refunded=? RETURNING *').bind(refunded, status, now(), pay.id, pay.refunded).first();
+  if (!r) return E('একই সময়ে অন্য রিফান্ড চলছে, আবার চেষ্টা করুন', 409);
+  await event(env, pay, 'refund', { amount, ref, viaGateway, reason: b.reason, by: u?.email || 'api' });
+  await audit(env, u, pay.merchant_id, 'payment.refund', `${pay.id} ${amount / 100}`, ip);
+  await queueWebhook(env, ctx, rowToPayment(r), 'payment.refunded');
+  return J({ ...publicPayment(rowToPayment(r)), refund_ref: ref });
+}
+
+// ---------------- router ----------------
+export default {
+  async fetch(req, env, ctx) {
+    const url = new URL(req.url);
+    const p = url.pathname.replace(/\/+$/, '') || '/';
+    const ip = ipOf(req);
+    try {
+      // CORS preflight for the public JS SDK (it only reads payment status).
+      if (req.method === 'OPTIONS') return new Response(null, { status: 204, headers: { 'Access-Control-Allow-Origin': '*', 'Access-Control-Allow-Methods': 'GET', 'Access-Control-Max-Age': '86400' } });
+
+      // ---- Merchant REST API ----
+      if (p.startsWith('/v1/')) {
+        const auth = await apiAuth(env, req);
+        if (!auth) return E('API key ঠিক নেই', 401, 'invalid_api_key');
+        if (await limited(env, 'api:' + auth.key.id, 300, 60)) return E('rate limit', 429, 'rate_limited');
+        if (p === '/v1/payments' && req.method === 'POST') return createPayment(env, auth, await body(req), req.headers.get('Idempotency-Key')?.slice(0, 80));
+        if (p === '/v1/payments' && req.method === 'GET') {
+          const oid = url.searchParams.get('order_id');
+          const rows = await all(env, `SELECT * FROM payments WHERE merchant_id=? AND mode=? ${oid ? 'AND order_id=?' : ''} ORDER BY created DESC LIMIT 50`, auth.merchant.id, auth.mode, ...(oid ? [oid] : []));
+          return J({ data: rows.map((r) => publicPayment(rowToPayment(r))) });
+        }
+        if (p === '/v1/methods') return J({ data: (await enabledMethods(env, auth.merchant.id, auth.mode)).map((m) => ({ id: m.id, name: m.name, kind: m.kind })) });
+        const m = p.match(/^\/v1\/payments\/(pay_[A-Za-z0-9]+)(\/refund)?$/);
+        if (m) {
+          const pay = await loadPayment(env, m[1]);
+          if (!pay || pay.merchant_id !== auth.merchant.id || pay.mode !== auth.mode) return E('payment পাওয়া যায়নি', 404, 'not_found');
+          if (!m[2] && req.method === 'GET') return J({ ...publicPayment(pay), checkout_url: FINAL.includes(pay.status) ? null : `${env.PUBLIC_URL}/c/${pay.id}` });
+          if (m[2] && req.method === 'POST') return refund(env, ctx, pay, await body(req), null, ip);
+        }
+        return E('not found', 404, 'not_found');
+      }
+
+      // ---- Hosted checkout ----
+      let m = p.match(/^\/c\/(pay_[A-Za-z0-9]+)(\/(start|manual|status|cancel))?$/);
+      if (m) {
+        if (await limited(env, 'co:' + ip, 120, 60)) return E('অনেক বেশি অনুরোধ, একটু পরে চেষ্টা করুন', 429);
+        const pay = await loadPayment(env, m[1]);
+        if (!pay) return html(resultPage({ title: 'পেমেন্ট পাওয়া যায়নি', text: 'লিংকটি ঠিক আছে কিনা দেখুন।', nonce: 'x' }), 'x');
+        const expired = pay.expires < now() && !FINAL.includes(pay.status) && pay.status !== 'verifying';
+        if (m[3] === 'status') return J({ status: pay.status, return_url: FINAL.includes(pay.status) ? returnUrl(pay) : null });
+        if (m[3] === 'cancel') {
+          if (!FINAL.includes(pay.status) && pay.status !== 'verifying') { await finalize(env, ctx, pay, { status: 'cancelled' }, 'customer'); }
+          const np = await loadPayment(env, pay.id);
+          return redirect(np.cancel_url ? addQuery(np.cancel_url, { payment_id: np.id, order_id: np.order_id, status: np.status }) : `${env.PUBLIC_URL}/c/${np.id}`);
+        }
+        if (req.method === 'POST') {
+          if (expired) return E('মেয়াদ শেষ', 410);
+          if (FINAL.includes(pay.status)) return J({ status: pay.status, return_url: returnUrl(pay) });
+          if (pay.status === 'verifying' && m[3] !== 'manual') return E('আপনার আগের পেমেন্ট যাচাই হচ্ছে');
+          const o = req.headers.get('Origin'); if (o && new URL(o).host !== url.host) return E('forbidden', 403);
+          const b = await body(req);
+          if (m[3] === 'start') return startProvider(env, req, pay, String(b.method || ''));
+          if (m[3] === 'manual') { if (await limited(env, 'man:' + pay.id, 6, 3600)) return E('অনেকবার চেষ্টা হয়েছে'); return submitManual(env, ctx, pay, b); }
+        }
+        const merchant = await one(env, 'SELECT * FROM merchants WHERE id=?', pay.merchant_id);
+        if (merchant.status !== 'active') return html(resultPage({ title: 'সাময়িকভাবে বন্ধ', text: '', nonce: 'x' }), 'x');
+        if (expired && pay.status !== 'expired') await run(env, "UPDATE payments SET status='expired', updated=? WHERE id=?", now(), pay.id);
+        const nonce = rand(16);
+        return html(checkoutPage({ p: pay, merchant, methods: await enabledMethods(env, pay.merchant_id, pay.mode), nonce, expired }), nonce);
+      }
+      m = p.match(/^\/(cb|ipn)\/([a-z]+)\/(pay_[A-Za-z0-9]+)$/);
+      if (m) return handleReturn(env, ctx, req, m[2], m[3], m[1] === 'ipn');
+
+      // ---- SMS device ----
+      if (p === '/device/pair' && req.method === 'POST') {
+        if (await limited(env, 'pair:' + ip, 10, 900)) return E('rate limit', 429);
+        const b = await body(req);
+        const d = await one(env, 'SELECT * FROM devices WHERE pair_code_hash=? AND paired=0 AND revoked=0 AND pair_expires>?', await sha256(String(b.code || '').trim().toUpperCase()), now());
+        if (!d) return E('কোড ভুল বা মেয়াদ শেষ', 403);
+        await run(env, 'UPDATE devices SET paired=1, pair_code_hash=NULL, name=COALESCE(?,name), last_seen=? WHERE id=?', b.name ? String(b.name).slice(0, 60) : null, now(), d.id);
+        const mer = await one(env, 'SELECT name FROM merchants WHERE id=?', d.merchant_id);
+        await audit(env, null, d.merchant_id, 'device.pair', d.id, ip);
+        return J({ device_id: d.id, secret: await open(env, d.secret), merchant: mer.name });
+      }
+      if ((p === '/device/sms' || p === '/device/ping') && req.method === 'POST') {
+        const raw = await req.text();
+        const d = await deviceAuth(env, req, raw);
+        if (!d) return E('device auth failed', 401);
+        if (p === '/device/ping') return J({ ok: true });
+        if (await limited(env, 'sms:' + d.id, 120, 60)) return E('rate limit', 429);
+        let b; try { b = JSON.parse(raw); } catch { return E('bad json'); }
+        const parsed = parseSms(b.sender, b.body);
+        if (!parsed) return J({ ok: true, ignored: true });
+        const bh = await sha256(d.merchant_id + '|' + parsed.channel + '|' + parsed.trx);
+        const ins = await env.DB.prepare('INSERT OR IGNORE INTO sms_inbox(merchant_id,device_id,channel,sender,body_hash,body,amount,trx,payer,received_at,created) VALUES(?,?,?,?,?,?,?,?,?,?,?) RETURNING id')
+          .bind(d.merchant_id, d.id, parsed.channel, String(b.sender).slice(0, 30), bh, String(b.body).slice(0, 600), parsed.amount, parsed.trx, parsed.payer, +b.received_at || now(), now()).first();
+        if (!ins) return J({ ok: true, duplicate: true });
+        // Match to a waiting payment with the same TrxID.
+        const waiting = await all(env, "SELECT * FROM payments WHERE merchant_id=? AND status='verifying' AND json_extract(manual,'$.trx')=?", d.merchant_id, parsed.trx);
+        let matched = null;
+        for (const w of waiting) if (await tryMatchManual(env, ctx, rowToPayment(w))) { matched = w.id; break; }
+        return J({ ok: true, parsed, matched });
+      }
+
+      // ---- static / UI ----
+      if (p === '/sdk.js') return new Response(SDK.replaceAll('__PUBLIC_URL__', env.PUBLIC_URL), { headers: { 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'public, max-age=3600', 'Access-Control-Allow-Origin': '*', ...SEC } });
+      if (p === '/docs') { const n = rand(16); return html(DOCS.replaceAll('__API_URL__', env.API_URL).replaceAll('__PUBLIC_URL__', env.PUBLIC_URL).replaceAll('__NONCE__', n), n); }
+      if (p === '/' || p === '/dashboard') { const n = rand(16); return html(DASHBOARD.replaceAll('__NONCE__', n), n); }
+      if (p.startsWith('/api/')) {
+        if (await limited(env, 'dash:' + ip, 300, 60)) return E('rate limit', 429);
+        return await dashApi(env, ctx, req, url, p);
+      }
+      if (p === '/robots.txt') return new Response('User-agent: *\nDisallow: /\n', { headers: { 'Content-Type': 'text/plain' } });
+      if (p === '/health') return J({ ok: true });
+      return E('not found', 404);
+    } catch (e) {
+      if (e.status) return E(e.message, e.status);
+      console.error('payhub error', e.stack || e);
+      return E('সার্ভারে সমস্যা হয়েছে', 500, 'server_error');
+    }
+  },
+
+  // Every minute: deliver webhooks, reconcile pending gateway payments, expire stale ones, clean up.
+  async scheduled(evt, env, ctx) {
+    const t = now();
+    for (const w of await all(env, 'SELECT id FROM webhook_queue WHERE done=0 AND next_at<=? ORDER BY next_at LIMIT 25', t)) await deliverOne(env, w.id);
+    const pend = await all(env, "SELECT * FROM payments WHERE status='pending' AND method IS NOT NULL AND method<>'manual' AND updated<? ORDER BY updated LIMIT 20", t - 90 * 1000);
+    for (const r of pend) {
+      const pay = rowToPayment(r), P = PROVIDERS[pay.method];
+      try {
+        const c = await providerCfg(env, pay.merchant_id, pay.method, pay.mode);
+        const res = await P.query({ cfg: c.cfg, test: pay.mode === 'test', payment: pay });
+        if (res.status === 'pending' && pay.expires < t - 30 * 60 * 1000) await finalize(env, ctx, pay, { status: 'failed', note: 'expired' }, 'cron');
+        else await finalize(env, ctx, pay, res, 'cron');
+      } catch (e) { await event(env, pay, 'reconcile.error', { error: String(e.message).slice(0, 200) }); }
+    }
+    await run(env, "UPDATE payments SET status='expired', updated=? WHERE status='created' AND expires<?", t, t);
+    await run(env, 'DELETE FROM sessions WHERE expires<?', t);
+    await run(env, 'DELETE FROM hits WHERE reset<?', t - 3600 * 1000);
+  },
+};
