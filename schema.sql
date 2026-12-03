@@ -67,6 +67,7 @@ CREATE TABLE IF NOT EXISTS payments (
   success_url TEXT, cancel_url TEXT,
   idem_key TEXT,
   manual TEXT,                     -- JSON {channel, sender, trx}
+  link_id TEXT,                    -- payment link / invoice that created it
   expires INTEGER NOT NULL,
   paid_at INTEGER,
   created INTEGER NOT NULL,
@@ -132,3 +133,28 @@ CREATE TABLE IF NOT EXISTS hits (
   k TEXT PRIMARY KEY, n INTEGER NOT NULL, reset INTEGER NOT NULL
 );
 CREATE TABLE IF NOT EXISTS settings (k TEXT PRIMARY KEY, v TEXT NOT NULL);
+
+-- Payment links & invoices (v2)
+CREATE TABLE IF NOT EXISTS links (
+  id TEXT PRIMARY KEY,               -- lnk_xxx
+  merchant_id TEXT NOT NULL,
+  mode TEXT NOT NULL,                -- test | live
+  kind TEXT NOT NULL DEFAULT 'link', -- link (reusable) | invoice (one customer, paid once)
+  ref TEXT,                          -- invoice number, e.g. INV-0007
+  title TEXT NOT NULL,
+  description TEXT,
+  amount INTEGER,                    -- poisha; NULL = customer types the amount
+  min_amount INTEGER,
+  items TEXT,                        -- invoice lines JSON [{name, qty, price(poisha)}]
+  customer TEXT NOT NULL DEFAULT '{}',
+  due_at INTEGER,
+  max_uses INTEGER,                  -- NULL = unlimited (links only)
+  uses INTEGER NOT NULL DEFAULT 0,
+  collected INTEGER NOT NULL DEFAULT 0,
+  redirect_url TEXT,
+  status TEXT NOT NULL DEFAULT 'active', -- active | inactive | paid
+  created INTEGER NOT NULL,
+  updated INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS links_merchant ON links(merchant_id, kind, created DESC);
+CREATE INDEX IF NOT EXISTS pay_link ON payments(link_id) WHERE link_id IS NOT NULL;

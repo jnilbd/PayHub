@@ -3,7 +3,8 @@
 import { PROVIDERS, UPCOMING } from './providers/index.js';
 import { CHANNELS } from './providers/manual.js';
 import { sha256, rand, id as newId, seal, open, hashPassword, checkPassword, newTotpSecret, checkTotp, hmacHex, safeEq } from './crypto.js';
-import { now, one, all, run, FINAL, rowToPayment, publicPayment, event, audit, providerCfg, enabledMethods, finalize, queueWebhook, deliverOne, tryMatchManual, newWebhookSecret } from './core.js';
+import { now, one, all, run, FINAL, rowToPayment, publicPayment, event, audit, providerCfg, enabledMethods, finalize, queueWebhook, deliverOne, tryMatchManual, newWebhookSecret, tgConfig, tgSend } from './core.js';
+import { createLink, linkOut, linkPage, linkPay, receiptPage, receiptUrl, qrSvg, linkPayments } from './links.js';
 import { parseSms } from './sms.js';
 import { checkoutPage, resultPage } from './ui/checkout.js';
 import DASHBOARD from './ui/dashboard.html';
@@ -141,10 +142,7 @@ async function submitManual(env, ctx, p, b) {
   await event(env, p, 'manual.submitted', manual);
   await tryMatchManual(env, ctx, p);
   p = await loadPayment(env, p.id);
-  if (p.status === 'verifying') {
-    const m = await one(env, 'SELECT * FROM merchants WHERE id=?', p.merchant_id);
-    if (m.webhook_url) await queueWebhook(env, ctx, p, 'payment.verifying');
-  }
+  if (p.status === 'verifying') await queueWebhook(env, ctx, p, 'payment.verifying');
   return J({ status: p.status, return_url: returnUrl(p) });
 }
 
@@ -186,6 +184,7 @@ async function deviceAuth(env, req, raw) {
   const secret = await open(env, d.secret);
   if (!safeEq(await hmacHex(secret, `${ts}.${raw}`), sig)) return null;
   await run(env, 'UPDATE devices SET last_seen=? WHERE id=?', now(), d.id);
+  if (d.last_seen && now() - d.last_seen > 2 * 3600 * 1000) await run(env, 'DELETE FROM settings WHERE k=?', 'devoff:' + d.id);
   return d;
 }
 
@@ -368,6 +367,67 @@ async function dashApi(env, ctx, req, url, p) {
       }
       if (method === 'DELETE' && seg[4]) { await run(env, 'UPDATE devices SET revoked=1 WHERE id=? AND merchant_id=?', seg[4], mid); await audit(env, u, mid, 'device.revoke', seg[4], ip); return J({ ok: true }); }
     }
+    if (seg[3] === 'links') {
+      if (method === 'GET' && !seg[4]) {
+        const kind = url.searchParams.get('kind') === 'invoice' ? 'invoice' : 'link';
+        return J((await all(env, 'SELECT * FROM links WHERE merchant_id=? AND kind=? ORDER BY created DESC LIMIT 200', mid, kind)).map((l) => linkOut(env, l)));
+      }
+      if (method === 'POST' && !seg[4]) {
+        const r = await createLink(env, m, b.mode, b, (x) => hostAllowed(m, x));
+        if (r.error) return E(r.error, 422);
+        await audit(env, u, mid, r.link.kind + '.create', r.link.id, ip);
+        return J(linkOut(env, r.link), 201);
+      }
+      if (seg[4]) {
+        const l = await one(env, 'SELECT * FROM links WHERE id=? AND merchant_id=?', seg[4], mid);
+        if (!l) return E('পাওয়া যায়নি', 404);
+        if (method === 'GET') return J({ ...linkOut(env, l), payments: await linkPayments(env, l.id) });
+        if (method === 'PATCH') {
+          if (l.status === 'paid' && l.kind === 'invoice') return E('পরিশোধিত ইনভয়েস বদলানো যায় না');
+          const st = b.status === 'inactive' ? 'inactive' : 'active';
+          await run(env, 'UPDATE links SET status=?, updated=? WHERE id=?', st, now(), l.id);
+          await audit(env, u, mid, 'link.' + st, l.id, ip);
+          return J({ ok: true });
+        }
+      }
+    }
+    if (seg[3] === 'telegram') {
+      const key = 'tg:' + mid;
+      if (method === 'GET') {
+        const c = (await tgConfig(env, mid)) || {};
+        return J({ configured: !!c.token, token: c.token ? '••••' + c.token.slice(-4) : '', chat_id: c.chat_id || '', events: c.events || { paid: true, verifying: true, refunded: true, failed: false, device: true, daily: true } });
+      }
+      if (method === 'PUT') {
+        const old = (await tgConfig(env, mid)) || {};
+        const tokIn = String(b.token || '').trim();
+        const token = !tokIn || tokIn.startsWith('••••') ? old.token : tokIn;
+        if (token && !/^\d{5,15}:[A-Za-z0-9_-]{30,50}$/.test(token)) return E('Bot token ঠিক নেই — @BotFather থেকে কপি করুন');
+        const chat = String(b.chat_id || '').trim().slice(0, 40);
+        if (chat && !/^(-?\d{4,20}|@[A-Za-z0-9_]{4,40})$/.test(chat)) return E('Chat ID ঠিক নেই');
+        const ev = {}; for (const k of ['paid', 'verifying', 'refunded', 'failed', 'device', 'daily']) ev[k] = !!b.events?.[k];
+        if (!token && !chat) await run(env, 'DELETE FROM settings WHERE k=?', key);
+        else await run(env, 'INSERT OR REPLACE INTO settings(k,v) VALUES(?,?)', key, await seal(env, { token, chat_id: chat, events: ev }));
+        await audit(env, u, mid, 'telegram.save', null, ip);
+        return J({ ok: true });
+      }
+      if (seg[4] === 'test' && method === 'POST') {
+        const c = await tgConfig(env, mid);
+        if (!c?.token || !c.chat_id) return E('আগে Bot token ও Chat ID সংরক্ষণ করুন');
+        try { await tgSend(c.token, c.chat_id, `✅ <b>PayHub</b> যুক্ত হয়েছে\n🏪 ${m.name.replace(/[<>&]/g, '')}\nএখন থেকে পেমেন্টের খবর এখানে আসবে।`); }
+        catch (e) { return E('Telegram: ' + e.message, 502); }
+        return J({ ok: true });
+      }
+      if (seg[4] === 'chats' && method === 'POST') { // help find the chat id: read the bot's latest updates
+        const tokIn = String(b.token || '').trim();
+        const token = tokIn && !tokIn.startsWith('••••') ? tokIn : (await tgConfig(env, mid))?.token;
+        if (!token) return E('আগে Bot token দিন');
+        const r = await fetch(`https://api.telegram.org/bot${token}/getUpdates`).then((x) => x.json()).catch(() => ({}));
+        if (!r.ok) return E('Telegram: ' + (r.description || 'token ঠিক নেই'), 502);
+        const seen = new Map();
+        for (const x of r.result || []) { const c = (x.message || x.channel_post || x.my_chat_member)?.chat; if (c) seen.set(c.id, { id: c.id, title: c.title || [c.first_name, c.last_name].filter(Boolean).join(' ') || c.username, type: c.type }); }
+        return J([...seen.values()]);
+      }
+    }
     if (seg[3] === 'users' && owner) {
       if (method === 'GET') return J(await all(env, 'SELECT id,email,name,role,created FROM users WHERE merchant_id=?', mid));
       if (method === 'POST') {
@@ -381,28 +441,53 @@ async function dashApi(env, ctx, req, url, p) {
   }
 
   // Payments
-  if (p === '/api/payments' && method === 'GET') {
+  if ((p === '/api/payments' || p === '/api/payments.csv') && method === 'GET') {
     const q = url.searchParams, w = [], a = [];
+    const csv = p.endsWith('.csv');
     const mid = q.get('merchant');
     if (!owner) { w.push('merchant_id=?'); a.push(u.merchant_id); } else if (mid) { w.push('merchant_id=?'); a.push(mid); }
     if (q.get('status')) { w.push('status=?'); a.push(q.get('status')); }
     if (q.get('mode')) { w.push('mode=?'); a.push(q.get('mode')); }
     if (q.get('q')) { w.push("(id=? OR order_id=? OR provider_trx LIKE ? OR json_extract(manual,'$.trx')=? OR json_extract(customer,'$.phone')=?)"); const s = q.get('q').trim(); a.push(s, s, '%' + s, s.toUpperCase(), s); }
     if (q.get('before')) { w.push('created<?'); a.push(+q.get('before')); }
-    const rows = await all(env, `SELECT * FROM payments ${w.length ? 'WHERE ' + w.join(' AND ') : ''} ORDER BY created DESC LIMIT 50`, ...a);
+    const day = (d, end) => { const t = Date.parse(d + 'T00:00:00+06:00'); return Number.isFinite(t) ? t + (end ? 864e5 : 0) : null; };
+    if (q.get('from') && day(q.get('from'))) { w.push('created>=?'); a.push(day(q.get('from'))); }
+    if (q.get('to') && day(q.get('to'), 1)) { w.push('created<?'); a.push(day(q.get('to'), 1)); }
+    const rows = await all(env, `SELECT * FROM payments ${w.length ? 'WHERE ' + w.join(' AND ') : ''} ORDER BY created DESC LIMIT ${csv ? 5000 : 50}`, ...a);
+    if (csv) {
+      const names = Object.fromEntries((await all(env, 'SELECT id,name FROM merchants')).map((x) => [x.id, x.name]));
+      const cell = (v) => { const t = String(v ?? ''); return /[",\n]/.test(t) || /^[=+\-@]/.test(t) ? '"' + (/^[=+\-@]/.test(t) ? "'" : '') + t.replace(/"/g, '""') + '"' : t; };
+      const head = ['payment_id', 'date', 'shop', 'order_id', 'amount', 'refunded', 'status', 'mode', 'method', 'trx_id', 'customer', 'phone', 'description'];
+      const lines = rows.map((r) => { const c = JSON.parse(r.customer || '{}'); const mn = r.manual ? JSON.parse(r.manual) : null;
+        return [r.id, new Date(r.created + 6 * 3600e3).toISOString().slice(0, 16).replace('T', ' '), names[r.merchant_id], r.order_id, r.amount / 100, r.refunded / 100, r.status, r.mode, mn ? mn.channel : r.method, r.provider_trx || mn?.trx, c.name, c.phone, r.description].map(cell).join(','); });
+      return new Response('\ufeff' + [head.join(','), ...lines].join('\r\n'), { headers: { 'Content-Type': 'text/csv; charset=utf-8', 'Content-Disposition': `attachment; filename="payhub-payments-${new Date().toISOString().slice(0, 10)}.csv"`, 'Cache-Control': 'no-store', ...SEC } });
+    }
     return J(rows.map((r) => ({ ...publicPayment(rowToPayment(r)), merchant_id: r.merchant_id, manual: r.manual ? JSON.parse(r.manual) : null })));
   }
   if (p === '/api/stats' && method === 'GET') {
-    const mid = owner ? url.searchParams.get('merchant') : u.merchant_id;
+    const q = url.searchParams;
+    const mid = owner ? q.get('merchant') : u.merchant_id;
+    const mode = q.get('mode') === 'test' ? 'test' : 'live';
+    const days = [7, 30, 90].includes(+q.get('days')) ? +q.get('days') : 30;
     const where = mid ? 'AND merchant_id=?' : '';
     const args = mid ? [mid] : [];
-    const since = now() - 30 * 864e5;
-    const tot = await one(env, `SELECT COUNT(*) n, COALESCE(SUM(amount),0) s FROM payments WHERE status='paid' AND mode='live' AND paid_at>? ${where}`, since, ...args);
-    const today = await one(env, `SELECT COUNT(*) n, COALESCE(SUM(amount),0) s FROM payments WHERE status='paid' AND mode='live' AND paid_at>? ${where}`, now() - 864e5, ...args);
-    const verifying = await one(env, `SELECT COUNT(*) n FROM payments WHERE status='verifying' ${where}`, ...args);
-    const byMethod = await all(env, `SELECT method, COUNT(*) n, SUM(amount) s FROM payments WHERE status='paid' AND mode='live' AND paid_at>? ${where} GROUP BY method`, since, ...args);
-    const daily = await all(env, `SELECT strftime('%Y-%m-%d', paid_at/1000 + 21600, 'unixepoch') d, SUM(amount) s FROM payments WHERE status='paid' AND mode='live' AND paid_at>? ${where} GROUP BY d ORDER BY d`, since, ...args);
-    return J({ month: tot, today, verifying: verifying.n, by_method: byMethod, daily });
+    const t = now(), since = t - days * 864e5, prevSince = since - days * 864e5;
+    const PAID = "status IN ('paid','refunded','partially_refunded')";
+    const sum = (a, b) => one(env, `SELECT COUNT(*) n, COALESCE(SUM(amount),0) s, COALESCE(SUM(refunded),0) r FROM payments WHERE ${PAID} AND mode=? AND paid_at>=? AND paid_at<? ${where}`, mode, a, b, ...args);
+    const dayStart = Date.parse(new Date(t + 6 * 3600e3).toISOString().slice(0, 10) + 'T00:00:00+06:00');
+    const [cur, prev, today, tried, verifying, byMethod, daily, recent] = await Promise.all([
+      sum(since, t + 1), sum(prevSince, since), sum(dayStart, t + 1),
+      one(env, `SELECT COUNT(*) n FROM payments WHERE mode=? AND created>=? AND (method IS NOT NULL OR ${PAID}) ${where}`, mode, since, ...args),
+      one(env, `SELECT COUNT(*) n FROM payments WHERE status='verifying' ${where}`, ...args),
+      all(env, `SELECT CASE WHEN method='manual' THEN 'manual:' || COALESCE(json_extract(manual,'$.channel'),'') ELSE method END method, COUNT(*) n, SUM(amount) s FROM payments WHERE ${PAID} AND mode=? AND paid_at>=? ${where} GROUP BY 1 ORDER BY s DESC`, mode, since, ...args),
+      all(env, `SELECT strftime('%Y-%m-%d', paid_at/1000 + 21600, 'unixepoch') d, COUNT(*) n, SUM(amount) s FROM payments WHERE ${PAID} AND mode=? AND paid_at>=? ${where} GROUP BY d ORDER BY d`, mode, since, ...args),
+      all(env, `SELECT * FROM payments WHERE mode=? ${where} ORDER BY created DESC LIMIT 8`, mode, ...args),
+    ]);
+    const offline = mid ? await one(env, 'SELECT COUNT(*) n FROM devices WHERE merchant_id=? AND paired=1 AND revoked=0 AND (last_seen IS NULL OR last_seen<?)', mid, t - 3600e3) : { n: 0 };
+    const links = mid ? await one(env, "SELECT COUNT(*) n FROM links WHERE merchant_id=? AND status='active'", mid) : { n: 0 };
+    return J({ days, mode, cur, prev, today, month: cur, tried: tried.n, verifying: verifying.n, by_method: byMethod, daily,
+      recent: recent.map((r) => ({ ...publicPayment(rowToPayment(r)), merchant_id: r.merchant_id, manual: r.manual ? JSON.parse(r.manual) : null })),
+      devices_offline: offline.n, links_active: links.n });
   }
   if (seg[1] === 'payments' && seg[2]) {
     const pay = await loadPayment(env, seg[2]);
@@ -411,7 +496,7 @@ async function dashApi(env, ctx, req, url, p) {
     if (seg.length === 3 && method === 'GET') {
       const evs = await all(env, 'SELECT type,data,created FROM events WHERE payment_id=? ORDER BY id', pay.id);
       const hooks = await all(env, 'SELECT id,event,attempts,last_status,last_error,done,created FROM webhook_queue WHERE payment_id=? ORDER BY id', pay.id);
-      return J({ ...publicPayment(pay), merchant_id: pay.merchant_id, manual: pay.manual, provider_ref: pay.provider_ref, events: evs, webhooks: hooks });
+      return J({ ...publicPayment(pay), merchant_id: pay.merchant_id, manual: pay.manual, provider_ref: pay.provider_ref, link_id: pay.link_id, receipt_url: await receiptUrl(env, pay.id), events: evs, webhooks: hooks });
     }
     if (seg[3] === 'approve' && method === 'POST') {
       if (pay.status !== 'verifying' && pay.status !== 'pending' && pay.status !== 'created') return E('এই অবস্থায় অনুমোদন করা যায় না');
@@ -480,6 +565,40 @@ async function refund(env, ctx, pay, b, u, ip) {
   return J({ ...publicPayment(rowToPayment(r)), refund_ref: ref });
 }
 
+// ---------------- Telegram: phone-offline alerts & daily summary ----------------
+async function telegramCron(env, t) {
+  const cfgs = await all(env, "SELECT k, v FROM settings WHERE k LIKE 'tg:%'");
+  if (!cfgs.length) return;
+  const dk = new Date(t + 6 * 3600e3); // Dhaka clock
+  const dailyNow = dk.getUTCHours() === 22 && dk.getUTCMinutes() < 5;
+  const dayKey = dk.toISOString().slice(0, 10);
+  for (const row of cfgs) {
+    const mid = row.k.slice(3);
+    const c = await open(env, row.v);
+    if (!c?.token || !c.chat_id) continue;
+    const m = await one(env, 'SELECT name FROM merchants WHERE id=?', mid);
+    if (!m) continue;
+    const nm = m.name.replace(/[<>&]/g, '');
+    if (c.events?.device) {
+      const off = await all(env, "SELECT id,name,last_seen FROM devices WHERE merchant_id=? AND paired=1 AND revoked=0 AND last_seen<? AND id NOT IN (SELECT substr(k,8) FROM settings WHERE k LIKE 'devoff:%')", mid, t - 2 * 3600e3);
+      for (const d of off) {
+        await run(env, 'INSERT OR REPLACE INTO settings(k,v) VALUES(?,?)', 'devoff:' + d.id, String(t));
+        await tgSend(c.token, c.chat_id, `📵 <b>SMS ফোন সংযোগহীন</b>\n🏪 ${nm}\n📱 ${String(d.name).replace(/[<>&]/g, '')} — ২ ঘণ্টার বেশি সাড়া নেই।\nফোনে ইন্টারনেট ও PayHub SMS অ্যাপ চালু আছে কিনা দেখুন, নইলে ম্যানুয়াল পেমেন্ট অটো-যাচাই হবে না।`).catch(() => {});
+      }
+    }
+    if (c.events?.daily && dailyNow && !(await one(env, 'SELECT k FROM settings WHERE k=?', `tgday:${mid}:${dayKey}`))) {
+      await run(env, 'INSERT OR REPLACE INTO settings(k,v) VALUES(?,?)', `tgday:${mid}:${dayKey}`, '1');
+      const start = Date.parse(dayKey + 'T00:00:00+06:00');
+      const s = await one(env, "SELECT COUNT(*) n, COALESCE(SUM(amount),0) s FROM payments WHERE merchant_id=? AND mode='live' AND status IN ('paid','refunded','partially_refunded') AND paid_at>=?", mid, start);
+      const v = await one(env, "SELECT COUNT(*) n FROM payments WHERE merchant_id=? AND status='verifying'", mid);
+      const by = await all(env, "SELECT CASE WHEN method='manual' THEN COALESCE(json_extract(manual,'$.channel'),'manual') ELSE method END k, COUNT(*) n, SUM(amount) s FROM payments WHERE merchant_id=? AND mode='live' AND status IN ('paid','refunded','partially_refunded') AND paid_at>=? GROUP BY 1 ORDER BY 3 DESC", mid, start);
+      const tk = (x) => '৳' + (x / 100).toLocaleString('en-IN', { maximumFractionDigits: 2 });
+      await tgSend(c.token, c.chat_id, [`📊 <b>আজকের হিসাব</b> — ${nm}`, `💰 মোট: <b>${tk(s.s)}</b> (${s.n}টি পেমেন্ট)`, ...by.map((x) => `   • ${x.k}: ${tk(x.s)} (${x.n})`), v.n ? `⏳ যাচাই বাকি: ${v.n}টি` : ''].filter(Boolean).join('\n')).catch(() => {});
+    }
+  }
+  if (dailyNow) await run(env, "DELETE FROM settings WHERE k LIKE 'tgday:%' AND k NOT LIKE ?", '%:' + dayKey);
+}
+
 // ---------------- router ----------------
 export default {
   async fetch(req, env, ctx) {
@@ -501,12 +620,18 @@ export default {
           const rows = await all(env, `SELECT * FROM payments WHERE merchant_id=? AND mode=? ${oid ? 'AND order_id=?' : ''} ORDER BY created DESC LIMIT 50`, auth.merchant.id, auth.mode, ...(oid ? [oid] : []));
           return J({ data: rows.map((r) => publicPayment(rowToPayment(r))) });
         }
+        if (p === '/v1/links' && req.method === 'POST') {
+          const r = await createLink(env, auth.merchant, auth.mode, await body(req), (x) => hostAllowed(auth.merchant, x));
+          if (r.error) return E(r.error, 422, 'invalid_link');
+          return J(linkOut(env, r.link), 201);
+        }
+        if (p === '/v1/links' && req.method === 'GET') return J({ data: (await all(env, 'SELECT * FROM links WHERE merchant_id=? AND mode=? ORDER BY created DESC LIMIT 100', auth.merchant.id, auth.mode)).map((l) => linkOut(env, l)) });
         if (p === '/v1/methods') return J({ data: (await enabledMethods(env, auth.merchant.id, auth.mode)).map((m) => ({ id: m.id, name: m.name, kind: m.kind })) });
         const m = p.match(/^\/v1\/payments\/(pay_[A-Za-z0-9]+)(\/refund)?$/);
         if (m) {
           const pay = await loadPayment(env, m[1]);
           if (!pay || pay.merchant_id !== auth.merchant.id || pay.mode !== auth.mode) return E('payment পাওয়া যায়নি', 404, 'not_found');
-          if (!m[2] && req.method === 'GET') return J({ ...publicPayment(pay), checkout_url: FINAL.includes(pay.status) ? null : `${env.PUBLIC_URL}/c/${pay.id}` });
+          if (!m[2] && req.method === 'GET') return J({ ...publicPayment(pay), checkout_url: FINAL.includes(pay.status) ? null : `${env.PUBLIC_URL}/c/${pay.id}`, receipt_url: await receiptUrl(env, pay.id) });
           if (m[2] && req.method === 'POST') return refund(env, ctx, pay, await body(req), null, ip);
         }
         return E('not found', 404, 'not_found');
@@ -540,6 +665,37 @@ export default {
         const nonce = rand(16);
         return html(checkoutPage({ p: pay, merchant, methods: await enabledMethods(env, pay.merchant_id, pay.mode), nonce, expired }), nonce);
       }
+      // ---- Payment links, invoices, receipts, QR ----
+      m = p.match(/^\/l\/(lnk_[A-Za-z0-9]+)$/);
+      if (m) {
+        if (await limited(env, 'lnk:' + ip, 60, 60)) return E('অনেক বেশি অনুরোধ, একটু পরে চেষ্টা করুন', 429);
+        const l = await one(env, 'SELECT * FROM links WHERE id=?', m[1]);
+        const nonce = rand(16);
+        if (!l) return html(resultPage({ title: 'লিংক পাওয়া যায়নি', text: 'লিংকটি ঠিক আছে কিনা দেখুন।', nonce }), nonce);
+        const merchant = await one(env, 'SELECT * FROM merchants WHERE id=?', l.merchant_id);
+        if (req.method === 'POST') {
+          const o = req.headers.get('Origin'); if (o && new URL(o).host !== url.host) return E('forbidden', 403);
+          if (await limited(env, 'lnkpay:' + ip, 15, 600)) return E('অনেকবার চেষ্টা হয়েছে, ১০ মিনিট পর চেষ্টা করুন', 429);
+          const r = await linkPay(env, l, merchant, await body(req));
+          return r.error ? E(r.error, r.status || 422) : J(r);
+        }
+        if (merchant.status !== 'active') return html(resultPage({ title: 'সাময়িকভাবে বন্ধ', text: '', nonce }), nonce);
+        return html(linkPage({ l, merchant, nonce }), nonce);
+      }
+      m = p.match(/^\/receipt\/(pay_[A-Za-z0-9]+)$/);
+      if (m) {
+        if (await limited(env, 'rc:' + ip, 60, 60)) return E('rate limit', 429);
+        const nonce = rand(16);
+        const page = await receiptPage(env, m[1], url.searchParams.get('t'), nonce);
+        return page ? html(page, nonce) : html(resultPage({ title: 'রসিদ পাওয়া যায়নি', text: 'লিংকটি ঠিক আছে কিনা দেখুন।', nonce }), nonce);
+      }
+      m = p.match(/^\/qr\/(lnk_[A-Za-z0-9]+)\.svg$/);
+      if (m) {
+        const l = await one(env, 'SELECT id FROM links WHERE id=?', m[1]);
+        if (!l) return E('not found', 404);
+        return new Response(qrSvg(`${env.PUBLIC_URL}/l/${l.id}`), { headers: { 'Content-Type': 'image/svg+xml', 'Cache-Control': 'public, max-age=86400', ...SEC } });
+      }
+
       m = p.match(/^\/(cb|ipn)\/([a-z]+)\/(pay_[A-Za-z0-9]+)$/);
       if (m) return handleReturn(env, ctx, req, m[2], m[3], m[1] === 'ipn');
 
@@ -607,6 +763,7 @@ export default {
       } catch (e) { await event(env, pay, 'reconcile.error', { error: String(e.message).slice(0, 200) }); }
     }
     await run(env, "UPDATE payments SET status='expired', updated=? WHERE status='created' AND expires<?", t, t);
+    try { await telegramCron(env, t); } catch (e) { console.error('telegram cron', e.stack || e); }
     await run(env, 'DELETE FROM sessions WHERE expires<?', t);
     await run(env, 'DELETE FROM hits WHERE reset<?', t - 3600 * 1000);
   },

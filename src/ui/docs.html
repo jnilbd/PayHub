@@ -64,13 +64,27 @@ function payhub_verify($raw, $header, $secret) {
 
 <h2>৫. চালু মাধ্যম — <code>GET /v1/methods</code></h2>
 
-<h2 id="sdk">৬. প্লাগইন ও SDK</h2>
+<h2>৬. পেমেন্ট লিংক ও ইনভয়েস — <code>POST /v1/links</code></h2>
+<p>ওয়েবসাইট ছাড়াই টাকা নেওয়ার লিংক। ড্যাশবোর্ড থেকেও বানানো যায়। লিংক যতবার খুশি ব্যবহার করা যায়; ইনভয়েস একজন কাস্টমারের জন্য, একবার পরিশোধ হলেই বন্ধ।</p>
+<pre>// নির্দিষ্ট পরিমাণের লিংক (max_uses না দিলে সীমাহীন)
+{ "title": "iPhone 13 ডিসপ্লে", "amount": 1500, "max_uses": 10 }
+// কাস্টমার নিজে পরিমাণ লিখবে
+{ "title": "অগ্রিম বুকিং", "min_amount": 200 }
+// ইনভয়েস
+{ "kind": "invoice", "title": "অক্টোবরের অর্ডার", "customer": { "name": "Rahim", "phone": "01712345678" },
+  "items": [ { "name": "Battery", "qty": 2, "price": 800 } ], "due_at": "2026-12-31" }</pre>
+<p>উত্তরে <code>url</code> (কাস্টমারকে পাঠান) আর <code>qr_url</code> (প্রিন্টযোগ্য QR) আসে। লিংক থেকে হওয়া পেমেন্টের webhook-এ <code>data.metadata.link_id</code> থাকে। তালিকা: <code>GET /v1/links</code>।</p>
+
+<h2>৭. কাস্টমারের রসিদ</h2>
+<p><code>GET /v1/payments/{id}</code>-এর উত্তরে <code>receipt_url</code> থাকে — প্রিন্ট/PDF করা যায় এমন রসিদ পেজ। কাস্টমারকে SMS/ইমেইলে পাঠাতে পারেন।</p>
+
+<h2 id="sdk">৮. প্লাগইন ও SDK</h2>
 <ul><li><a href="/app/payhub-woocommerce.zip">WooCommerce প্লাগইন</a> — WordPress → Plugins → Add New → Upload। Settings-এ API key ও Webhook secret দিন।</li>
 <li><a href="/app/payhub-php.php">PHP ক্লায়েন্ট</a> · <a href="/app/payhub-node.mjs">Node.js ক্লায়েন্ট</a></li>
 <li>ব্রাউজার হেল্পার: <code>&lt;script src="__PUBLIC_URL__/sdk.js"&gt;&lt;/script&gt;</code></li>
 <li><a href="/app/payhub-sms.apk">PayHub SMS অ্যাপ (Android)</a> — সেন্ড মানি অটো-যাচাইয়ের জন্য</li></ul>
 
-<h2>৭. টেস্ট মোড</h2>
+<h2>৯. টেস্ট মোড</h2>
 <p><code>sk_test_</code> key দিয়ে সব কিছু স্যান্ডবক্সে চলে। নিজের স্যান্ডবক্স তথ্য না দিলে SSLCOMMERZ, aamarPay ও shurjoPay-এর পাবলিক স্যান্ডবক্স ব্যবহার হয়। bKash ও Nagad-এর স্যান্ডবক্স তাদের কাছ থেকে নিতে হয় — ওরা আপনার ডোমেইন whitelist করে দেয়।</p>
 
 <h2>নিরাপত্তা</h2>

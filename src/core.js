@@ -69,7 +69,10 @@ export async function finalize(env, ctx, p, res, source) {
       await run(env, "UPDATE payments SET status='failed', updated=? WHERE id=?", now(), p.id);
       return 'failed';
     }
-    if (r) await queueWebhook(env, ctx, rowToPayment(r), 'payment.paid');
+    if (r) {
+      if (r.link_id) await linkPaid(env, r);
+      await queueWebhook(env, ctx, rowToPayment(r), 'payment.paid');
+    }
     return 'paid';
   }
   if (res.status === 'failed' || res.status === 'cancelled') {
@@ -87,6 +90,7 @@ export async function finalize(env, ctx, p, res, source) {
 // ---------- Webhooks: signed with HMAC-SHA256, retried with backoff ----------
 const BACKOFF = [60, 300, 900, 3600, 6 * 3600, 24 * 3600];
 export async function queueWebhook(env, ctx, p, type) {
+  if (!type.startsWith('webhook.')) await notify(env, ctx, p, type).catch(() => {});
   const m = await one(env, 'SELECT webhook_url FROM merchants WHERE id=?', p.merchant_id);
   if (!m?.webhook_url) return;
   const body = JSON.stringify({ id: 'evt_' + crypto.randomUUID().replace(/-/g, ''), type, created: Math.floor(now() / 1000), data: publicPayment(p) });
@@ -143,4 +147,50 @@ export async function tryMatchManual(env, ctx, p) {
 export async function newWebhookSecret(env) {
   const raw = 'whsec_' + [...crypto.getRandomValues(new Uint8Array(24))].map((b) => b.toString(16).padStart(2, '0')).join('');
   return { raw, sealed: await seal(env, raw) };
+}
+
+// ---------- Payment links / invoices: count a paid payment against its link ----------
+async function linkPaid(env, pay) {
+  await run(env, `UPDATE links SET uses=uses+1, collected=collected+?, updated=?,
+    status = CASE WHEN kind='invoice' OR (max_uses IS NOT NULL AND uses+1>=max_uses) THEN 'paid' ELSE status END WHERE id=?`, pay.amount, now(), pay.link_id);
+}
+
+// ---------- Telegram notifications (merchant's own bot; token stored encrypted) ----------
+const tgEsc = (s) => String(s ?? '').replace(/[&<>]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;' }[c]));
+const tk = (p) => '৳' + (p / 100).toLocaleString('en-IN', { maximumFractionDigits: 2 });
+export async function tgConfig(env, merchantId) {
+  const r = await one(env, 'SELECT v FROM settings WHERE k=?', 'tg:' + merchantId);
+  return r ? (await open(env, r.v)) || null : null;
+}
+export async function tgSend(token, chatId, text) {
+  const ac = new AbortController(); const t = setTimeout(() => ac.abort(), 10000);
+  try {
+    const r = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
+      method: 'POST', signal: ac.signal, headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ chat_id: chatId, text, parse_mode: 'HTML', disable_web_page_preview: true }),
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!j.ok) throw new Error(j.description || 'Telegram error ' + r.status);
+    return j;
+  } finally { clearTimeout(t); }
+}
+const NOTE = {
+  'payment.paid': ['✅', 'পেমেন্ট সফল', 'paid'],
+  'payment.verifying': ['⏳', 'যাচাই দরকার (TrxID মেলেনি)', 'verifying'],
+  'payment.refunded': ['↩️', 'রিফান্ড হয়েছে', 'refunded'],
+  'payment.failed': ['❌', 'পেমেন্ট ব্যর্থ', 'failed'],
+  'payment.cancelled': ['🚫', 'পেমেন্ট বাতিল', 'failed'],
+};
+export async function notify(env, ctx, p, type) {
+  const n = NOTE[type]; if (!n) return;
+  const c = await tgConfig(env, p.merchant_id);
+  if (!c?.token || !c.chat_id || !c.events?.[n[2]]) return;
+  const m = await one(env, 'SELECT name FROM merchants WHERE id=?', p.merchant_id);
+  const cu = p.customer || {};
+  const trx = p.provider_trx || (p.manual ? `${p.manual.channel}:${p.manual.trx}` : '');
+  const text = [`${n[0]} <b>${n[1]}</b>${p.mode === 'test' ? ' (টেস্ট)' : ''}`, `🏪 ${tgEsc(m?.name)}`, `💰 <b>${tk(p.amount)}</b>${type === 'payment.refunded' ? ` (রিফান্ড মোট ${tk(p.refunded)})` : ''}`,
+    `🧾 অর্ডার: ${tgEsc(p.order_id)}`, p.method ? `💳 ${tgEsc(p.method)}${trx ? ' · <code>' + tgEsc(trx) + '</code>' : ''}` : '',
+    cu.name || cu.phone ? `👤 ${tgEsc(cu.name || '')} ${tgEsc(cu.phone || '')}` : '', `🔗 ${env.PUBLIC_URL}/#pay=${p.id}`].filter(Boolean).join('\n');
+  const job = tgSend(c.token, c.chat_id, text).catch((e) => event(env, p, 'telegram.error', { error: String(e.message).slice(0, 200) }));
+  if (ctx?.waitUntil) ctx.waitUntil(job); else await job;
 }
