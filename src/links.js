@@ -4,7 +4,7 @@
 import qrcode from './vendor/qrcode.mjs';
 import { id as newId, rand, hmacHex } from './crypto.js';
 import { now, one, all, run, FINAL, rowToPayment, event } from './core.js';
-import { shell } from './ui/checkout.js';
+import { shell, shopHeader, trustRow, acceptRow } from './ui/checkout.js';
 
 const PAY_TTL = 30 * 60 * 1000;
 const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
@@ -88,7 +88,7 @@ export function linkPage({ l, merchant, nonce, err }) {
   const inv = l.kind === 'invoice';
   const body = `${l.mode === 'test' ? '<div class="test">টেস্ট মোড — আসল টাকা কাটবে না</div>' : ''}
 <div class="wrap"><div class="card">
- <div class="hd"><div class="m">${merchant.logo_url ? `<img src="${esc(merchant.logo_url)}" alt="">` : ''}<span>${esc(merchant.name)}</span></div>
+ <div class="hd">${shopHeader(merchant)}
   ${inv ? `<div class="sub" style="margin-top:10px">ইনভয়েস ${esc(l.ref || '')}${l.due_at ? ' · পরিশোধের শেষ তারিখ ' + esc(dhakaDay(l.due_at)) : ''}</div>` : ''}
   <div style="font-size:19px;font-weight:600;margin-top:${inv ? 4 : 10}px">${esc(l.title)}</div>
   ${l.amount != null ? `<div class="amt">${tk(l.amount)}</div>` : ''}</div>
@@ -105,7 +105,8 @@ export function linkPage({ l, merchant, nonce, err }) {
    <button class="btn" id="go" type="submit">পেমেন্ট করুন ›</button>
   </form>`}
  </div></div>
- <div class="ft">🔒 নিরাপদ পেমেন্ট · টাকা সরাসরি <b>${esc(merchant.name)}</b>-এর অ্যাকাউন্টে যায়<br>Powered by PayHub</div>
+ ${trustRow(merchant)}${acceptRow()}
+ <div class="ft">টাকা সরাসরি <b>${esc(merchant.name)}</b>-এর নিজের অ্যাকাউন্টে জমা হয় · Secured by PayHub</div>
 </div>
 <style>.it{width:100%;border-collapse:collapse;font-size:14.5px;margin:0 0 16px}.it th{font-size:12.5px;color:#64748b;text-align:left;font-weight:600;border-bottom:1px solid #e2e8f0;padding:6px 4px}.it td{padding:8px 4px;border-bottom:1px solid #f1f5f9}.it .tt td{font-weight:700;font-size:16px;border:0}</style>
 <script nonce="${nonce}">
@@ -161,7 +162,7 @@ export async function receiptPage(env, pid, token, nonce) {
   const back = l?.redirect_url || m.site_url;
   const body = `${p.mode === 'test' ? '<div class="test np">টেস্ট মোড — আসল টাকা কাটেনি</div>' : ''}
 <div class="wrap"><div class="card">
- <div class="hd"><div class="m">${m.logo_url ? `<img src="${esc(m.logo_url)}" alt="">` : ''}<span>${esc(m.name)}</span></div>
+ <div class="hd">${shopHeader(m)}
   <div class="sub" style="margin-top:12px">${paid ? 'পেমেন্ট রসিদ' : 'পেমেন্টের অবস্থা'}</div><div class="amt">${tk(p.amount)}</div></div>
  <div class="bd">
   <div class="msg ${paid ? 'ok' : wait ? 'wait' : 'err'}">${paid ? (p.status === 'paid' ? '✅ পেমেন্ট সফল হয়েছে' : '↩️ ' + (p.status === 'refunded' ? 'পুরো টাকা ফেরত দেওয়া হয়েছে' : `${tk(p.refunded)} ফেরত দেওয়া হয়েছে`))
