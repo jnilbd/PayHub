@@ -341,8 +341,10 @@ async function dashApi(env, ctx, req, url, p) {
         if (P.id === 'manual') {
           const ch = (Array.isArray(b.config?.channels) ? b.config.channels : []).filter((c) => CHANNELS[c.channel] && c.channel !== 'bank')
             .map((c) => ({ channel: c.channel, number: String(c.number || '').replace(/[^\d]/g, '').slice(0, 14), type: ['personal', 'merchant', 'agent'].includes(c.type) ? c.type : 'personal', note: String(c.note || '').slice(0, 120) }));
-          const bk = b.config?.bank || {};
-          cfg = { channels: ch, bank: { bank: String(bk.bank || '').slice(0, 80), account_name: String(bk.account_name || '').slice(0, 80), account_no: String(bk.account_no || '').slice(0, 30), branch: String(bk.branch || '').slice(0, 80), routing: String(bk.routing || '').slice(0, 20) }, auto_approve_max: Math.max(0, Number(b.config?.auto_approve_max) || 0) };
+          const cleanBank = (bk) => ({ bank: String(bk.bank || '').slice(0, 80), account_name: String(bk.account_name || '').slice(0, 80), account_no: String(bk.account_no || '').replace(/[^\d\-]/g, '').slice(0, 30), branch: String(bk.branch || '').slice(0, 80), routing: String(bk.routing || '').replace(/\D/g, '').slice(0, 20), swift: String(bk.swift || '').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 11) });
+          const rawBanks = Array.isArray(b.config?.banks) ? b.config.banks : b.config?.bank ? [b.config.bank] : [];
+          const banks = rawBanks.slice(0, 3).map(cleanBank).filter((x) => x.account_no);
+          cfg = { channels: ch, banks, bank: banks[0] || {}, auto_approve_max: Math.max(0, Number(b.config?.auto_approve_max) || 0) };
         } else {
           cfg = {};
           for (const f of P.fields) {

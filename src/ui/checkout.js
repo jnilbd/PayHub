@@ -43,7 +43,7 @@ export function checkoutPage({ p, merchant, methods, nonce, expired }) {
   const auto = methods.filter((m) => m.kind === 'auto');
   const manual = methods.find((m) => m.id === 'manual');
   const chans = manual ? (manual.cfg.channels || []).filter((c) => c.number) : [];
-  const bank = manual?.cfg?.bank?.account_no ? manual.cfg.bank : null;
+  const banks = (manual?.cfg?.banks?.length ? manual.cfg.banks : manual?.cfg?.bank?.account_no ? [manual.cfg.bank] : []).filter((x) => x.account_no);
   const done = ['paid', 'refunded', 'partially_refunded'].includes(p.status);
   const body = `
 ${p.mode === 'test' ? '<div class="test">টেস্ট মোড — আসল টাকা কাটবে না</div>' : ''}
@@ -54,10 +54,10 @@ ${p.mode === 'test' ? '<div class="test">টেস্ট মোড — আসল
  ${done ? `<div class="msg ok">✅ পেমেন্ট সম্পন্ন হয়েছে।</div>` : expired ? `<div class="msg err">এই পেমেন্ট লিংকের মেয়াদ শেষ। দোকানে ফিরে আবার চেষ্টা করুন।</div>` : `
   <div id="pick">
    ${auto.length ? `<div class="h">অনলাইনে পেমেন্ট (তাৎক্ষণিক)</div>` + auto.map((m) => `<button class="opt" data-auto="${m.id}">${badge(m.id)}<b>${esc(m.id === 'sslcommerz' ? 'কার্ড / ব্যাংক / সব ওয়ালেট' : m.name)}</b><small>›</small></button>`).join('') : ''}
-   ${chans.length || bank ? `<div class="h">সেন্ড মানি / ব্যাংক ট্রান্সফার</div>` : ''}
+   ${chans.length || banks.length ? `<div class="h">সেন্ড মানি / ব্যাংক ট্রান্সফার</div>` : ''}
    ${chans.map((c, i) => `<button class="opt" data-man="${i}">${badge(c.channel)}<b>${esc(CHANNELS[c.channel] || c.channel)} ${c.type === 'merchant' ? 'Payment' : c.type === 'agent' ? 'Cash In' : 'Send Money'}</b><small>›</small></button>`).join('')}
-   ${bank ? `<button class="opt" data-man="bank">${badge('bank')}<b>${esc(bank.bank || 'ব্যাংক ট্রান্সফার')}</b><small>›</small></button>` : ''}
-   ${!auto.length && !chans.length && !bank ? '<div class="msg err">এই দোকানে এখনো কোনো পেমেন্ট মাধ্যম চালু নেই।</div>' : ''}
+   ${banks.map((b, i) => `<button class="opt" data-man="bank${i}">${badge('bank')}<b>${esc(b.bank || 'ব্যাংক ট্রান্সফার')}<br><small style="font-weight:400">ব্যাংক ট্রান্সফার / ডিপোজিট</small></b><small>›</small></button>`).join('')}
+   ${!auto.length && !chans.length && !banks.length ? '<div class="msg err">এই দোকানে এখনো কোনো পেমেন্ট মাধ্যম চালু নেই।</div>' : ''}
   </div>
   <div id="man" class="hide"></div>
   <div id="busy" class="hide"><div class="spin"></div><p style="text-align:center">একটু অপেক্ষা করুন…</p></div>
@@ -68,7 +68,7 @@ ${p.mode === 'test' ? '<div class="test">টেস্ট মোড — আসল
  <div class="ft">🔒 নিরাপদ পেমেন্ট · টাকা সরাসরি <b>${esc(merchant.name)}</b>-এর অ্যাকাউন্টে যায়<br>Powered by PayHub</div>
 </div>
 <script nonce="${nonce}">
-const PID=${JSON.stringify(p.id)}, CH=${JSON.stringify(chans)}, BANK=${JSON.stringify(bank)}, AMT=${JSON.stringify(tk(p.amount))}, NAMES=${JSON.stringify(CHANNELS)};
+const PID=${JSON.stringify(p.id)}, CH=${JSON.stringify(chans)}, BANKS=${JSON.stringify(banks)}, AMT=${JSON.stringify(tk(p.amount))}, NAMES=${JSON.stringify(CHANNELS)};
 const $=s=>document.querySelector(s), show=(id,on)=>$(id)&&$(id).classList.toggle('hide',!on);
 const esc=s=>String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 async function post(u,b){const r=await fetch(u,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(b||{})});return r.json().catch(()=>({error:'নেটওয়ার্ক সমস্যা'}))}
@@ -76,10 +76,11 @@ function msg(t,c){$('#out').innerHTML='<div class="msg '+c+'">'+t+'</div>'}
 document.querySelectorAll('[data-auto]').forEach(b=>b.onclick=async()=>{show('#pick',0);show('#busy',1);
  const r=await post('/c/'+PID+'/start',{method:b.dataset.auto}); if(r.redirect){location.href=r.redirect;return}
  show('#busy',0);show('#pick',1);msg(esc(r.error||'সমস্যা হয়েছে, আবার চেষ্টা করুন'),'err')});
-document.querySelectorAll('[data-man]').forEach(b=>b.onclick=()=>{const k=b.dataset.man;const c=k==='bank'?{channel:'bank'}:CH[+k];
- const how=k==='bank'?'<div class="box">ব্যাংক: <b>'+esc(BANK.bank)+'</b><br>অ্যাকাউন্টের নাম: <b>'+esc(BANK.account_name)+'</b><br>অ্যাকাউন্ট নম্বর: <span class="num">'+esc(BANK.account_no)+'</span><button class="cp" data-cp="'+esc(BANK.account_no)+'">কপি</button>'+(BANK.branch?'<br>শাখা: '+esc(BANK.branch):'')+(BANK.routing?'<br>রাউটিং: '+esc(BANK.routing):'')+'<br>পরিমাণ: <b>'+AMT+'</b></div>'
+document.querySelectorAll('[data-man]').forEach(b=>b.onclick=()=>{const k=b.dataset.man;const isBank=k.startsWith('bank');const BANK=isBank?BANKS[+k.slice(4)]:null;const c=isBank?{channel:'bank'}:CH[+k];
+ const cp=v=>'<button class="cp" data-cp="'+esc(v)+'">কপি</button>';
+ const how=isBank?'<div class="box">ব্যাংক: <b>'+esc(BANK.bank)+'</b><br>অ্যাকাউন্টের নাম: <b>'+esc(BANK.account_name)+'</b><br>অ্যাকাউন্ট নম্বর: <span class="num">'+esc(BANK.account_no)+'</span>'+cp(BANK.account_no)+(BANK.branch?'<br>শাখা: '+esc(BANK.branch):'')+(BANK.routing?'<br>রাউটিং: '+esc(BANK.routing)+cp(BANK.routing):'')+(BANK.swift?'<br>SWIFT: '+esc(BANK.swift):'')+'<br>পরিমাণ: <b>'+AMT+'</b><br><small>NPSB / BEFTN / RTGS / ক্যাশ ডিপোজিট — যেকোনোভাবে পাঠিয়ে নিচে রেফারেন্স দিন</small></div>'
  :'<div class="box">১. '+esc(NAMES[c.channel]||c.channel)+' অ্যাপ বা *ডায়াল থেকে <b>'+(c.type==='merchant'?'Payment':c.type==='agent'?'Cash In':'Send Money')+'</b> করুন<br>২. নম্বর: <span class="num">'+esc(c.number)+'</span><button class="cp" data-cp="'+esc(c.number)+'">কপি</button><br>৩. পরিমাণ: <b>'+AMT+'</b> (ঠিক এই পরিমাণ)<br>৪. নিচে আপনার নম্বর ও TrxID দিন'+(c.note?'<br><small>'+esc(c.note)+'</small>':'')+'</div>';
- $('#man').innerHTML=how+'<label>যে নম্বর/অ্যাকাউন্ট থেকে পাঠিয়েছেন</label><input id="snd" inputmode="numeric" maxlength="20" placeholder="01XXXXXXXXX"><label>Transaction ID (TrxID)</label><input id="trx" maxlength="30" placeholder="যেমন: BKH7X9Q2LM" autocapitalize="characters"><button class="btn" id="sub">যাচাই করুন</button><button class="btn ghost" id="back">অন্য মাধ্যম বেছে নিন</button>';
+ $('#man').innerHTML=how+'<label>যে নম্বর/অ্যাকাউন্ট থেকে পাঠিয়েছেন</label><input id="snd" inputmode="numeric" maxlength="20" placeholder="01XXXXXXXXX"><label>'+(isBank?'ট্রান্সফার রেফারেন্স / ডিপোজিট স্লিপ নম্বর':'Transaction ID (TrxID)')+'</label><input id="trx" maxlength="30" placeholder="'+(isBank?'যেমন: NPSB রেফারেন্স':'যেমন: BKH7X9Q2LM')+'" autocapitalize="characters"><button class="btn" id="sub">যাচাই করুন</button><button class="btn ghost" id="back">অন্য মাধ্যম বেছে নিন</button>';
  show('#pick',0);show('#man',1);$('#out').innerHTML='';
  $('#man').querySelectorAll('[data-cp]').forEach(x=>x.onclick=()=>{navigator.clipboard&&navigator.clipboard.writeText(x.dataset.cp);x.textContent='কপি হয়েছে'});
  $('#back').onclick=()=>{show('#man',0);show('#pick',1);$('#out').innerHTML=''};
