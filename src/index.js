@@ -359,15 +359,15 @@ async function dashApi(env, ctx, req, url, p) {
       }
     }
     if (seg[3] === 'devices') {
-      if (method === 'GET') return J(await all(env, 'SELECT id,name,paired,last_seen,revoked,created,pair_expires FROM devices WHERE merchant_id=? ORDER BY created DESC', mid));
+      if (method === 'GET') return J(await all(env, "SELECT id,merchant_id,name,paired,last_seen,revoked,created,pair_expires FROM devices WHERE merchant_id IN (?, '*') ORDER BY created DESC", mid));
       if (method === 'POST') {
         const code = String(Math.floor(100000 + Math.random() * 900000)) + '-' + rand(4).toUpperCase();
         const did = newId('dev');
-        await run(env, 'INSERT INTO devices(id,merchant_id,name,secret,pair_code_hash,pair_expires,created) VALUES(?,?,?,?,?,?,?)', did, mid, String(b.name || 'Phone').slice(0, 60), await seal(env, rand(48)), await sha256(code), now() + 15 * 60 * 1000, now());
+        await run(env, 'INSERT INTO devices(id,merchant_id,name,secret,pair_code_hash,pair_expires,created) VALUES(?,?,?,?,?,?,?)', did, owner && b.shared ? '*' : mid, String(b.name || 'Phone').slice(0, 60), await seal(env, rand(48)), await sha256(code), now() + 15 * 60 * 1000, now());
         await audit(env, u, mid, 'device.create', did, ip);
         return J({ id: did, code, api_url: env.API_URL }, 201);
       }
-      if (method === 'DELETE' && seg[4]) { await run(env, 'UPDATE devices SET revoked=1 WHERE id=? AND merchant_id=?', seg[4], mid); await audit(env, u, mid, 'device.revoke', seg[4], ip); return J({ ok: true }); }
+      if (method === 'DELETE' && seg[4]) { await run(env, `UPDATE devices SET revoked=1 WHERE id=? AND (merchant_id=? ${owner ? "OR merchant_id='*'" : ''})`, seg[4], mid); await audit(env, u, mid, 'device.revoke', seg[4], ip); return J({ ok: true }); }
     }
     if (seg[3] === 'links') {
       if (method === 'GET' && !seg[4]) {
@@ -485,7 +485,7 @@ async function dashApi(env, ctx, req, url, p) {
       all(env, `SELECT strftime('%Y-%m-%d', paid_at/1000 + 21600, 'unixepoch') d, COUNT(*) n, SUM(amount) s FROM payments WHERE ${PAID} AND mode=? AND paid_at>=? ${where} GROUP BY d ORDER BY d`, mode, since, ...args),
       all(env, `SELECT * FROM payments WHERE mode=? ${where} ORDER BY created DESC LIMIT 8`, mode, ...args),
     ]);
-    const offline = mid ? await one(env, 'SELECT COUNT(*) n FROM devices WHERE merchant_id=? AND paired=1 AND revoked=0 AND (last_seen IS NULL OR last_seen<?)', mid, t - 3600e3) : { n: 0 };
+    const offline = mid ? await one(env, "SELECT COUNT(*) n FROM devices WHERE merchant_id IN (?, '*') AND paired=1 AND revoked=0 AND (last_seen IS NULL OR last_seen<?)", mid, t - 3600e3) : { n: 0 };
     const links = mid ? await one(env, "SELECT COUNT(*) n FROM links WHERE merchant_id=? AND status='active'", mid) : { n: 0 };
     return J({ days, mode, cur, prev, today, month: cur, tried: tried.n, verifying: verifying.n, by_method: byMethod, daily,
       recent: recent.map((r) => ({ ...publicPayment(rowToPayment(r)), merchant_id: r.merchant_id, manual: r.manual ? JSON.parse(r.manual) : null })),
@@ -524,7 +524,7 @@ async function dashApi(env, ctx, req, url, p) {
   }
   if (p === '/api/sms' && method === 'GET') {
     const mid = owner ? url.searchParams.get('merchant') : u.merchant_id;
-    const rows = mid ? await all(env, 'SELECT id,channel,sender,amount,trx,payer,received_at,matched_payment,created FROM sms_inbox WHERE merchant_id=? ORDER BY id DESC LIMIT 100', mid)
+    const rows = mid ? await all(env, "SELECT id,channel,sender,amount,trx,payer,received_at,matched_payment,created FROM sms_inbox WHERE merchant_id IN (?, '*') ORDER BY id DESC LIMIT 100", mid)
       : await all(env, 'SELECT id,merchant_id,channel,sender,amount,trx,payer,received_at,matched_payment,created FROM sms_inbox ORDER BY id DESC LIMIT 100');
     return J(rows);
   }
@@ -582,7 +582,7 @@ async function telegramCron(env, t) {
     if (!m) continue;
     const nm = m.name.replace(/[<>&]/g, '');
     if (c.events?.device) {
-      const off = await all(env, "SELECT id,name,last_seen FROM devices WHERE merchant_id=? AND paired=1 AND revoked=0 AND last_seen<? AND id NOT IN (SELECT substr(k,8) FROM settings WHERE k LIKE 'devoff:%')", mid, t - 2 * 3600e3);
+      const off = await all(env, "SELECT id,name,last_seen FROM devices WHERE merchant_id IN (?, '*') AND paired=1 AND revoked=0 AND last_seen<? AND id NOT IN (SELECT substr(k,8) FROM settings WHERE k LIKE 'devoff:%')", mid, t - 2 * 3600e3);
       for (const d of off) {
         await run(env, 'INSERT OR REPLACE INTO settings(k,v) VALUES(?,?)', 'devoff:' + d.id, String(t));
         await tgSend(c.token, c.chat_id, `📵 <b>SMS ফোন সংযোগহীন</b>\n🏪 ${nm}\n📱 ${String(d.name).replace(/[<>&]/g, '')} — ২ ঘণ্টার বেশি সাড়া নেই।\nফোনে ইন্টারনেট ও PayHub SMS অ্যাপ চালু আছে কিনা দেখুন, নইলে ম্যানুয়াল পেমেন্ট অটো-যাচাই হবে না।`).catch(() => {});
@@ -708,7 +708,7 @@ export default {
         const d = await one(env, 'SELECT * FROM devices WHERE pair_code_hash=? AND paired=0 AND revoked=0 AND pair_expires>?', await sha256(String(b.code || '').trim().toUpperCase()), now());
         if (!d) return E('কোড ভুল বা মেয়াদ শেষ', 403);
         await run(env, 'UPDATE devices SET paired=1, pair_code_hash=NULL, name=COALESCE(?,name), last_seen=? WHERE id=?', b.name ? String(b.name).slice(0, 60) : null, now(), d.id);
-        const mer = await one(env, 'SELECT name FROM merchants WHERE id=?', d.merchant_id);
+        const mer = d.merchant_id === '*' ? { name: 'সব দোকান' } : await one(env, 'SELECT name FROM merchants WHERE id=?', d.merchant_id);
         await audit(env, null, d.merchant_id, 'device.pair', d.id, ip);
         return J({ device_id: d.id, secret: await open(env, d.secret), merchant: mer.name });
       }
@@ -726,7 +726,9 @@ export default {
           .bind(d.merchant_id, d.id, parsed.channel, String(b.sender).slice(0, 30), bh, String(b.body).slice(0, 600), parsed.amount, parsed.trx, parsed.payer, +b.received_at || now(), now()).first();
         if (!ins) return J({ ok: true, duplicate: true });
         // Match to a waiting payment with the same TrxID.
-        const waiting = await all(env, "SELECT * FROM payments WHERE merchant_id=? AND status='verifying' AND json_extract(manual,'$.trx')=?", d.merchant_id, parsed.trx);
+        const waiting = d.merchant_id === '*'
+          ? await all(env, "SELECT * FROM payments WHERE status='verifying' AND json_extract(manual,'$.trx')=?", parsed.trx)
+          : await all(env, "SELECT * FROM payments WHERE merchant_id=? AND status='verifying' AND json_extract(manual,'$.trx')=?", d.merchant_id, parsed.trx);
         let matched = null;
         for (const w of waiting) if (await tryMatchManual(env, ctx, rowToPayment(w))) { matched = w.id; break; }
         return J({ ok: true, parsed, matched });

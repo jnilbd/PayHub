@@ -129,7 +129,7 @@ export async function deliverOne(env, id) {
 export async function tryMatchManual(env, ctx, p) {
   if (!p.manual || FINAL.includes(p.status)) return false;
   const { channel, trx } = p.manual;
-  const s = await one(env, 'SELECT * FROM sms_inbox WHERE merchant_id=? AND trx=? AND matched_payment IS NULL', p.merchant_id, trx);
+  const s = await one(env, "SELECT * FROM sms_inbox WHERE merchant_id IN (?, '*') AND trx=? AND matched_payment IS NULL ORDER BY id", p.merchant_id, trx);
   if (!s) return false;
   if (s.channel !== channel) { await event(env, p, 'manual.channel_mismatch', { sms: s.channel, given: channel }); return false; }
   // Short payment: keep it in "verifying" for a human to decide (customer may top up or need a refund).
