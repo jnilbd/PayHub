@@ -4,8 +4,9 @@ CREATE TABLE IF NOT EXISTS users (
   email TEXT UNIQUE NOT NULL,
   name TEXT,
   pass_hash TEXT NOT NULL,          -- pbkdf2$iter$salt$hash
-  role TEXT NOT NULL DEFAULT 'merchant',   -- owner | merchant
-  merchant_id TEXT,                 -- for merchant users
+  role TEXT NOT NULL DEFAULT 'merchant',   -- owner (platform) | admin (account owner) | merchant (shop staff)
+  merchant_id TEXT,                 -- for shop staff
+  org_id TEXT,                      -- account the user belongs to
   totp_secret TEXT,                 -- encrypted, null = 2FA off
   failed INTEGER NOT NULL DEFAULT 0,
   locked_until INTEGER NOT NULL DEFAULT 0,
@@ -19,6 +20,7 @@ CREATE TABLE IF NOT EXISTS sessions (
 );
 CREATE TABLE IF NOT EXISTS merchants (
   id TEXT PRIMARY KEY,
+  org_id TEXT,
   name TEXT NOT NULL,
   site_url TEXT,
   allowed_hosts TEXT NOT NULL DEFAULT '[]',  -- JSON list of hosts allowed for success/cancel urls
@@ -158,3 +160,15 @@ CREATE TABLE IF NOT EXISTS links (
 );
 CREATE INDEX IF NOT EXISTS links_merchant ON links(merchant_id, kind, created DESC);
 CREATE INDEX IF NOT EXISTS pay_link ON payments(link_id) WHERE link_id IS NOT NULL;
+
+-- Accounts (v3)
+CREATE TABLE IF NOT EXISTS orgs (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  phone TEXT,
+  status TEXT NOT NULL DEFAULT 'active',   -- active | suspended
+  plan TEXT NOT NULL DEFAULT 'free',
+  created INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS merchants_org ON merchants(org_id);
+CREATE INDEX IF NOT EXISTS users_org ON users(org_id);

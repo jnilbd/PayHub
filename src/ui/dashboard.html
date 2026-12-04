@@ -101,6 +101,7 @@ const I=n=>`<svg class="i" viewBox="0 0 24 24">${({home:'<path d="M3 11l9-8 9 8"
 function toast(t,err){$$('.toast').forEach(x=>x.remove());const d=document.createElement('div');d.className='toast'+(err?' err':'');d.textContent=t;document.body.appendChild(d);setTimeout(()=>d.remove(),3800)}
 async function api(m,u,b){const r=await fetch(u,{method:m,headers:b?{'Content-Type':'application/json'}:{},body:b?JSON.stringify(b):undefined,credentials:'same-origin'});
  const j=await r.json().catch(()=>({error:'সার্ভার উত্তর দেয়নি'}));if(r.status===401&&j.code==='unauthenticated'){S.me=null;render();throw new Error('login')}
+ if(r.status===403&&j.code==='suspended'){$('#main')&&($('#main').innerHTML='<div class="card">'+empty('⛔',esc(j.error))+'</div>');throw new Error('suspended')}
  if(!r.ok||j.error){toast(j.error||'সমস্যা হয়েছে',1);throw new Error(j.error)}return j}
 function modal(html,cls=''){const d=document.createElement('div');d.className='modal '+cls;d.innerHTML='<div>'+html+'</div>';d.addEventListener('mousedown',e=>{if(e.target===d)d.remove()});d.addEventListener('click',e=>{if(e.target.closest('[data-close]'))d.remove()});document.body.appendChild(d);bindCopy(d);return d}
 function drawer(html){$$('.drawer').forEach(x=>x.remove());const d=document.createElement('div');d.className='drawer';d.innerHTML='<div>'+html+'</div>';d.addEventListener('mousedown',e=>{if(e.target===d)d.remove()});d.addEventListener('click',e=>{if(e.target.closest('[data-close]'))d.remove()});document.body.appendChild(d);bindCopy(d);return d}
@@ -112,53 +113,70 @@ const cpBox=(v,big)=>`<div class="secret" ${big?'style="font-size:22px;letter-sp
 const empty=(e,t,extra='')=>`<div class="empty"><div class="e">${e}</div>${t}${extra?'<div style="margin-top:12px">'+extra+'</div>':''}</div>`;
 const mid=()=>S.all?'':S.merchant?.id||'';
 const owner=()=>S.me?.user.role==='owner';
+const admin=()=>['owner','admin'].includes(S.me?.user.role);
 
 async function boot(){
  try{const me=await fetch('/api/me',{credentials:'same-origin'});if(me.ok){S.me=await me.json();S.merchants=await api('GET','/api/merchants');const last=localStorage.getItem('ph_m');S.all=last==='*'&&owner()&&S.merchants.length>1;S.merchant=S.merchants.find(m=>m.id===last)||S.merchants[0]||null;S.mode=localStorage.getItem('ph_mode')||'live'}}catch{}
- if(!S.me){const st=await fetch('/api/status').then(r=>r.json()).catch(()=>({setup:true}));S.setup=st.setup}
+ if(!S.me){const st=await fetch('/api/status').then(r=>r.json()).catch(()=>({setup:true}));S.setup=st.setup;S.signupOpen=st.signup_open}
  route()}
-function route(){const h=location.hash.slice(1);if(h.startsWith('pay=')){S.page=S.page||'payments';render();payDetail(h.slice(4));history.replaceState(null,'','#'+(S.page||'payments'));return}S.page=h||'overview';render()}
+function route(){const h=location.hash.slice(1);if(!S.me)return render();if(h==='welcome'){S.page='overview';history.replaceState(null,'','#overview');render();welcome();return}if(h.startsWith('pay=')){S.page=S.page||'payments';render();payDetail(h.slice(4));history.replaceState(null,'','#'+(S.page||'payments'));return}S.page=h||'overview';render()}
 window.addEventListener('hashchange',route);
 
 const NAV=[['overview','home','সারসংক্ষেপ'],['payments','card','পেমেন্ট'],['links','link','পেমেন্ট লিংক'],['invoices','file','ইনভয়েস'],0,['methods','gear','পেমেন্ট মাধ্যম'],['devices','phone','SMS অ্যাপ'],['sms','mail','SMS ইনবক্স'],0,['settings','shop','দোকানের সেটিংস'],['notify','bell','Telegram নোটিফিকেশন'],['keys','key','API Key'],['webhooks','bell','Webhook লগ'],['integrate','code','সাইটে যুক্ত করুন']];
-const TITLES=Object.fromEntries(NAV.filter(Boolean).map(([k,,t])=>[k,t]).concat([['merchants','সব দোকান'],['audit','অডিট লগ'],['account','অ্যাকাউন্ট ও নিরাপত্তা']]));
-const ALLOK=['overview','payments','merchants','audit','account'];
+const TITLES=Object.fromEntries(NAV.filter(Boolean).map(([k,,t])=>[k,t]).concat([['merchants','আমার দোকানসমূহ'],['audit','অডিট লগ'],['account','অ্যাকাউন্ট ও নিরাপত্তা'],['orgs','সব অ্যাকাউন্ট']]));
+const ALLOK=['overview','payments','merchants','audit','account','orgs'];
 
 function render(){
  if(!S.me)return renderLogin();
- const nav=[...NAV];if(owner())nav.push(0,['merchants','build','সব দোকান'],['audit','shield','অডিট লগ']);nav.push(['account','user','অ্যাকাউন্ট']);
- const seps=['','কনফিগারেশন','ডেভেলপার ও সেটিংস','মালিক'];let si=0;
+ const nav=[...NAV];if(admin())nav.push(0,['merchants','build','আমার দোকানসমূহ'],['audit','shield','অডিট লগ']);if(owner())nav.push(['orgs','user','সব অ্যাকাউন্ট (মালিক)']);nav.push(['account','user','অ্যাকাউন্ট']);
+ const seps=['','কনফিগারেশন','ডেভেলপার ও সেটিংস','অ্যাকাউন্ট'];let si=0;
  const u=S.me.user;
  $('#root').innerHTML=`<aside class="side" id="side"><div class="brand"><div class="logo">৳</div><div>PayHub<small>পেমেন্ট হাব</small></div></div>
- ${S.merchants.length?`<div class="shop"><select id="msel">${owner()&&S.merchants.length>1?`<option value="*" ${S.all?'selected':''}>🏬 সব দোকান</option>`:''}${S.merchants.map(m=>`<option value="${m.id}" ${!S.all&&m.id===S.merchant?.id?'selected':''}>${esc(m.name)}</option>`).join('')}</select></div>`:''}
+ ${S.merchants.length?`<div class="shop"><select id="msel">${admin()&&S.merchants.length>1?`<option value="*" ${S.all?'selected':''}>🏬 সব দোকান</option>`:''}${S.merchants.map(m=>`<option value="${m.id}" ${!S.all&&m.id===S.merchant?.id?'selected':''}>${esc(m.name)}</option>`).join('')}</select></div>`:''}
  <nav class="nav">${nav.map(x=>x===0?`<div class="sep">${seps[++si]||''}</div>`:`<a href="#${x[0]}" class="${S.page===x[0]?'on':''}">${I(x[1])}<span>${x[2]}</span>${x[0]==='payments'&&S.verifying?`<span class="cnt">${S.verifying}</span>`:''}</a>`).join('')}</nav>
  <div class="me"><div class="av">${esc((u.name||u.email)[0].toUpperCase())}</div><div><b>${esc(u.name||'')}</b><span>${esc(u.email)}</span></div><button id="logout" title="লগআউট">${I('out')}</button></div></aside>
  <main class="main"><div class="bar"><button class="ham" id="ham">${I('menu')}</button><h1>${TITLES[S.page]||''}</h1><span id="bx" class="row"></span>
  ${['overview','payments','links','invoices'].includes(S.page)?`<div class="seg ${S.mode==='test'?'test':''}" id="mseg"><button data-m="live" class="${S.mode==='live'?'on':''}">লাইভ</button><button data-m="test" class="${S.mode==='test'?'on':''}">টেস্ট</button></div>`:''}</div>
  <div class="content" id="main"><div class="spin"></div></div></main>`;
  $('#msel')&&($('#msel').onchange=e=>{const v=e.target.value;S.all=v==='*';if(!S.all)S.merchant=S.merchants.find(m=>m.id===v);localStorage.setItem('ph_m',v);render()});
- $('#logout').onclick=async()=>{await api('POST','/api/logout',{});location.hash='';location.reload()};
+ $('#logout').onclick=async()=>{await api('POST','/api/logout',{});location.href='/'};
  $('#ham').onclick=()=>$('#side').classList.toggle('open');
  $$('.nav a').forEach(a=>a.addEventListener('click',()=>$('#side').classList.remove('open')));
  $('.main').addEventListener('click',e=>{if($('#side').classList.contains('open')&&!e.target.closest('#ham'))$('#side').classList.remove('open')});
  $$('#mseg button').forEach(b=>b.onclick=()=>{S.mode=b.dataset.m;localStorage.setItem('ph_mode',S.mode);render()});
- if(!S.merchant&&!['merchants','account','audit'].includes(S.page)){$('#main').innerHTML=`<div class="card">${owner()?empty('🏪','<h3>প্রথম দোকান তৈরি করুন</h3><p class="mut">আপনার প্রতিটা সাইট PayHub-এ একটা করে "দোকান"।</p>','<a class="btn" href="#merchants">দোকান তৈরি করুন</a>'):empty('🔒','আপনার অ্যাকাউন্টে কোনো দোকান যুক্ত নেই।')}</div>`;return}
+ if(!S.merchant&&!['merchants','account','audit','orgs'].includes(S.page)){$('#main').innerHTML=`<div class="card">${admin()?empty('🏪','<h3>প্রথম দোকান তৈরি করুন</h3><p class="mut">আপনার প্রতিটা সাইট PayHub-এ একটা করে "দোকান"।</p>','<a class="btn" href="#merchants">দোকান তৈরি করুন</a>'):empty('🔒','আপনার অ্যাকাউন্টে কোনো দোকান যুক্ত নেই।')}</div>`;return}
  if(S.all&&!ALLOK.includes(S.page)){$('#main').innerHTML=`<div class="card">${empty('🏬','এই পাতার জন্য বাঁ দিক থেকে একটা নির্দিষ্ট দোকান বেছে নিন।')}</div>`;return}
  (PAGES[S.page]||PAGES.overview)().catch(e=>{if(e.message!=='login')$('#main').innerHTML='<div class="card">'+esc(e.message)+'</div>'})}
 const bx=h=>{$('#bx').innerHTML=h};
 
 function renderLogin(){
- $('#root').innerHTML=`<div class="login"><div class="art"><div class="brand" style="padding:0"><div class="logo">৳</div><div>PayHub<small>পেমেন্ট হাব</small></div></div>
- <div><h2>সব পেমেন্ট এক জায়গায়,<br>টাকা সরাসরি আপনার অ্যাকাউন্টে।</h2><p>bKash, Nagad, কার্ড, ব্যাংক, সেন্ড মানি — সব দোকানের সব পেমেন্ট এক ড্যাশবোর্ডে। SMS অটো-যাচাই, পেমেন্ট লিংক, ইনভয়েস আর Telegram নোটিফিকেশন।</p>
- <div class="chips"><span>bKash</span><span>Nagad</span><span>SSLCOMMERZ</span><span>aamarPay</span><span>shurjoPay</span><span>Rocket</span><span>ব্যাংক</span></div></div><div class="mut sm">🔒 এনক্রিপ্টেড · 2FA · অডিট লগ</div></div>
- <div class="f"><div>${S.setup?`<h2 style="margin:0 0 4px">স্বাগতম 👋</h2><p class="mut" style="margin:0 0 10px">আপনার অ্যাকাউন্টে লগইন করুন</p><label>ইমেইল</label><input id="em" type="email" autocomplete="username"><label>পাসওয়ার্ড</label><input id="pw" type="password" autocomplete="current-password">
- <div id="tf" class="hide"><label>২-ধাপের কোড (Authenticator অ্যাপ)</label><input id="tc" inputmode="numeric" maxlength="6" autocomplete="one-time-code"></div><br><button class="btn" id="go" style="width:100%;padding:12px">লগইন</button>`
- :`<h2 style="margin:0 0 4px">প্রথমবার সেটআপ</h2><p class="mut">মালিকের অ্যাকাউন্ট তৈরি করুন।</p><label>সেটআপ টোকেন</label><input id="tok"><label>আপনার নাম</label><input id="nm"><label>ইমেইল</label><input id="em" type="email"><label>পাসওয়ার্ড (১০+ অক্ষর)</label><input id="pw" type="password"><br><button class="btn" id="go" style="width:100%;padding:12px">অ্যাকাউন্ট তৈরি করুন</button>`}</div></div></div>`;
+ const mode=!S.setup?'setup':location.hash==='#signup'?'signup':'login';
+ const F=(id,label,attrs='')=>`<label>${label}</label><input id="${id}" ${attrs}>`;
+ const form=mode==='setup'?`<h2 style="margin:0 0 4px">প্রথমবার সেটআপ</h2><p class="mut">প্ল্যাটফর্ম মালিকের অ্যাকাউন্ট তৈরি করুন।</p>${F('tok','সেটআপ টোকেন')}${F('nm','আপনার নাম')}${F('em','ইমেইল','type="email"')}${F('pw','পাসওয়ার্ড (১০+ অক্ষর)','type="password"')}<br><button class="btn" id="go" style="width:100%;padding:12px">অ্যাকাউন্ট তৈরি করুন</button>`
+ :mode==='signup'?`<h2 style="margin:0 0 4px">ফ্রি অ্যাকাউন্ট খুলুন</h2><p class="mut" style="margin:0 0 6px">৫ মিনিটে পেমেন্ট নেওয়া শুরু করুন। কোনো কার্ড লাগবে না।</p>
+  ${F('nm','আপনার নাম','autocomplete="name" maxlength="80"')}${F('sh','দোকান / ব্যবসার নাম','maxlength="80" placeholder="যেমন: রহিম ফ্যাশন হাউস"')}
+  <div class="grid g2" style="gap:0 12px">${F('ph','মোবাইল নম্বর','inputmode="tel" placeholder="01XXXXXXXXX" maxlength="15"')}${F('st','ওয়েবসাইট / ফেসবুক পেজ (ঐচ্ছিক)','placeholder="example.com"')}</div>
+  ${F('em','ইমেইল','type="email" autocomplete="username"')}${F('pw','পাসওয়ার্ড (কমপক্ষে ১০ অক্ষর)','type="password" autocomplete="new-password"')}
+  <input id="hp" tabindex="-1" autocomplete="off" style="position:absolute;left:-9999px" aria-hidden="true">
+  <label class="chk" style="margin-top:12px"><input type="checkbox" id="ag"> আমি <a href="/terms" target="_blank">শর্তাবলী</a> ও <a href="/privacy" target="_blank">গোপনীয়তা নীতি</a> পড়েছি এবং মেনে নিচ্ছি</label>
+  <button class="btn" id="go" style="width:100%;padding:12px;margin-top:10px">অ্যাকাউন্ট খুলুন →</button>
+  <p class="mut sm" style="text-align:center;margin-top:14px">আগে থেকেই অ্যাকাউন্ট আছে? <a href="#login" id="sw">লগইন করুন</a></p>`
+ :`<h2 style="margin:0 0 4px">স্বাগতম 👋</h2><p class="mut" style="margin:0 0 10px">আপনার অ্যাকাউন্টে লগইন করুন</p>${F('em','ইমেইল','type="email" autocomplete="username"')}${F('pw','পাসওয়ার্ড','type="password" autocomplete="current-password"')}
+  <div id="tf" class="hide"><label>২-ধাপের কোড (Authenticator অ্যাপ)</label><input id="tc" inputmode="numeric" maxlength="6" autocomplete="one-time-code"></div><br><button class="btn" id="go" style="width:100%;padding:12px">লগইন</button>
+  ${S.signupOpen!==false?`<p class="mut sm" style="text-align:center;margin-top:16px">নতুন? <a href="#signup" id="sw">ফ্রি অ্যাকাউন্ট খুলুন</a></p>`:''}`;
+ $('#root').innerHTML=`<div class="login"><div class="art"><a href="/" class="brand" style="padding:0"><div class="logo">৳</div><div>PayHub<small>পেমেন্ট হাব</small></div></a>
+ <div><h2>সব পেমেন্ট এক জায়গায়,<br>টাকা সরাসরি আপনার অ্যাকাউন্টে।</h2><p>bKash, Nagad, Rocket, Upay, ব্যাংক — আপনার নিজের নম্বর ও অ্যাকাউন্টে টাকা নিন। SMS অটো-যাচাই, পেমেন্ট লিংক, ইনভয়েস আর Telegram নোটিফিকেশন।</p>
+ <div class="chips"><span>✓ টাকা সরাসরি আপনার কাছে</span><span>✓ SMS অটো-যাচাই</span><span>✓ এখন ফ্রি</span></div></div><div class="mut sm">🔒 এনক্রিপ্টেড · 2FA · অডিট লগ · <a href="/terms" style="color:#94a3b8">শর্তাবলী</a></div></div>
+ <div class="f"><div style="position:relative">${form}</div></div></div>`;
+ const sw=$('#sw');if(sw)sw.onclick=e=>{e.preventDefault();location.hash=sw.getAttribute('href').slice(1)==='login'?'':'signup';renderLogin()};
  const go=async()=>{const b=$('#go');b.disabled=true;try{
-  if(!S.setup){await api('POST','/api/setup',{token:$('#tok').value.trim(),name:$('#nm').value,email:$('#em').value,password:$('#pw').value});toast('তৈরি হয়েছে, এবার লগইন করুন');S.setup=true;return renderLogin()}
+  if(mode==='setup'){await api('POST','/api/setup',{token:$('#tok').value.trim(),name:$('#nm').value,email:$('#em').value,password:$('#pw').value});toast('তৈরি হয়েছে, এবার লগইন করুন');S.setup=true;return renderLogin()}
+  if(mode==='signup'){if(!$('#ag').checked){toast('শর্তাবলীতে সম্মতি দিন',1);b.disabled=false;return}
+   await api('POST','/api/signup',{name:$('#nm').value,shop:$('#sh').value,phone:$('#ph').value,site_url:$('#st').value,email:$('#em').value,password:$('#pw').value,agree:true,website:$('#hp').value});
+   location.hash='welcome';location.reload();return}
   const r=await api('POST','/api/login',{email:$('#em').value,password:$('#pw').value,totp:$('#tc').value||undefined});
-  if(r.need_totp){$('#tf').classList.remove('hide');$('#tc').focus();b.disabled=false;return}location.reload()}catch{b.disabled=false}};
- $('#go').onclick=go;$$('.login input').forEach(i=>i.addEventListener('keydown',e=>{if(e.key==='Enter')go()}))}
+  if(r.need_totp){$('#tf').classList.remove('hide');$('#tc').focus();b.disabled=false;return}location.hash='';location.reload()}catch{b.disabled=false}};
+ $('#go').onclick=go;$$('.login input:not([type=checkbox])').forEach(i=>i.addEventListener('keydown',e=>{if(e.key==='Enter')go()}))}
 
 // ---------- chart ----------
 function areaChart(el,days,data){
@@ -193,6 +211,7 @@ async overview(){
  $('#main').innerHTML=`
  ${s.verifying?`<div class="alert w">${I('clock')} ${s.verifying}টি ম্যানুয়াল পেমেন্ট যাচাইয়ের অপেক্ষায় — টাকা এসেছে কিনা দেখে অনুমোদন দিন।<a href="#payments" id="gov">দেখুন →</a></div>`:''}
  ${s.devices_offline?`<div class="alert b">${I('phone')} ${s.devices_offline}টি SMS ফোন ১ ঘণ্টার বেশি সংযোগহীন — অটো-যাচাই বন্ধ থাকতে পারে।<a href="#devices">দেখুন →</a></div>`:''}
+ ${s.setup&&Object.values(s.setup).some(v=>!v)?onboard(s.setup):''}
  ${S.mode==='test'?'<div class="alert w">🧪 টেস্ট মোডের হিসাব দেখছেন — এগুলো আসল টাকা নয়।</div>':''}
  <div class="grid g4">
   <div class="card kpi"><div class="l"><i>${I('up')}</i>আয় (${S.days} দিন)</div><div class="v">${tkc(net)}</div><div class="s">${ch(s.cur.s,s.prev.s)} আগের ${S.days} দিনের তুলনায়</div></div>
@@ -254,9 +273,9 @@ async methods(){
 async devices(){
  const ds=await api('GET',`/api/merchants/${mid()}/devices`);
  bx(`<button class="btn sm" id="nd">${I('plus')} নতুন ফোন</button>`);
- $('#main').innerHTML=`<div class="grid g21"><div class="card"><h3>যুক্ত ফোন</h3><p class="hint">যে ফোনে আপনার bKash/Nagad নম্বরের SMS আসে।</p>${ds.length?`<div class="tw"><table><tr><th>নাম</th><th>অবস্থা</th><th>শেষ সংযোগ</th><th></th></tr>${ds.map(d=>{const off=d.paired&&!d.revoked&&(!d.last_seen||Date.now()-d.last_seen>36e5);return `<tr><td><b>📱 ${esc(d.name)}</b>${d.merchant_id==='*'?' <span class="pill nd s-active">সব দোকান</span>':''}<div class="mono mut">${d.id}</div></td><td>${d.revoked?pill('failed','বাতিল'):d.paired?(off?pill('verifying','সংযোগহীন'):pill('paid','সক্রিয়')):pill('pending','কোডের অপেক্ষায়')}</td><td>${ago(d.last_seen)}</td><td style="text-align:right">${d.revoked?'':`<button class="btn sm gh" data-rv="${d.id}">বাতিল</button>`}</td></tr>`}).join('')}</table></div>`:empty('📱','কোনো ফোন যুক্ত নেই')}</div>
+ $('#main').innerHTML=`<div class="grid g21"><div class="card"><h3>যুক্ত ফোন</h3><p class="hint">যে ফোনে আপনার bKash/Nagad নম্বরের SMS আসে।</p>${ds.length?`<div class="tw"><table><tr><th>নাম</th><th>অবস্থা</th><th>শেষ সংযোগ</th><th></th></tr>${ds.map(d=>{const off=d.paired&&!d.revoked&&(!d.last_seen||Date.now()-d.last_seen>36e5);return `<tr><td><b>📱 ${esc(d.name)}</b>${String(d.merchant_id).startsWith('org:')?' <span class="pill nd s-active">সব দোকান</span>':''}<div class="mono mut">${d.id}</div></td><td>${d.revoked?pill('failed','বাতিল'):d.paired?(off?pill('verifying','সংযোগহীন'):pill('paid','সক্রিয়')):pill('pending','কোডের অপেক্ষায়')}</td><td>${ago(d.last_seen)}</td><td style="text-align:right">${d.revoked?'':`<button class="btn sm gh" data-rv="${d.id}">বাতিল</button>`}</td></tr>`}).join('')}</table></div>`:empty('📱','কোনো ফোন যুক্ত নেই')}</div>
  <div class="card"><h3>কীভাবে চালু করবেন</h3><ol class="mut" style="line-height:1.9;padding-left:18px;margin:8px 0 14px"><li>ফোনে <b>PayHub SMS</b> অ্যাপ ইনস্টল করুন</li><li>"নতুন ফোন" চাপুন — কোড পাবেন (১৫ মিনিট)</li><li>অ্যাপে সার্ভার ঠিকানা ও কোড দিন, SMS অনুমতি দিন</li><li>অ্যাপ শুধু "টাকা গ্রহণ" SMS পাঠায় — ব্যক্তিগত কোনো SMS নয়</li></ol><a class="btn gh" href="/app/payhub-sms.apk">${I('dl')} APK ডাউনলোড</a></div></div>`;
- $('#nd').onclick=async()=>{const r0=await ask('নতুন ফোন যুক্ত করুন',[{k:'name',label:'ফোনের নাম',value:'দোকানের ফোন',ph:'যেমন: দোকানের Samsung'},...(owner()?[{k:'shared',label:'এই ফোন কোন দোকানের পেমেন্ট যাচাই করবে?',options:[['1','সব দোকান (সব দোকানে একই নম্বর)'],['','শুধু '+esc(S.merchant.name)]]}]:[])],'কোড তৈরি করুন');if(!r0)return;const r=await api('POST',`/api/merchants/${mid()}/devices`,{name:r0.name,shared:!!r0.shared});
+ $('#nd').onclick=async()=>{const r0=await ask('নতুন ফোন যুক্ত করুন',[{k:'name',label:'ফোনের নাম',value:'দোকানের ফোন',ph:'যেমন: দোকানের Samsung'},...(admin()?[{k:'shared',label:'এই ফোন কোন দোকানের পেমেন্ট যাচাই করবে?',options:[['1','সব দোকান (সব দোকানে একই নম্বর)'],['','শুধু '+esc(S.merchant.name)]]}]:[])],'কোড তৈরি করুন');if(!r0)return;const r=await api('POST',`/api/merchants/${mid()}/devices`,{name:r0.name,shared:!!r0.shared});
   modal(`<h3>অ্যাপে এই তথ্য দিন</h3><label>সার্ভার ঠিকানা</label>${cpBox(r.api_url)}<label>পেয়ারিং কোড (১৫ মিনিট চলবে)</label>${cpBox(r.code,1)}<div class="mft"><button class="btn" data-close>ঠিক আছে</button></div>`);PAGES.devices()};
  $$('[data-rv]').forEach(b=>b.onclick=async()=>{if(!await sure('এই ফোনটি বাতিল করবেন? এরপর এই ফোন থেকে আসা SMS আর গ্রহণ হবে না।'))return;await api('DELETE',`/api/merchants/${mid()}/devices/${b.dataset.rv}`);PAGES.devices()})},
 
@@ -283,7 +302,7 @@ async settings(){
  <div><label>লোগো URL</label><input id="s_logo" value="${esc(m.logo_url||'')}" placeholder="https://…/logo.png"></div><div><label>ব্র্যান্ড রং</label><input id="s_color" type="color" value="${esc(m.brand_color||'#0f766e')}" style="height:44px;padding:4px"></div>
  </div><div class="row" style="margin-top:16px"><button class="btn" id="s_save">সংরক্ষণ</button><button class="btn gh" id="s_test">Webhook টেস্ট</button><button class="btn gh" id="s_rot">Webhook secret নতুন করুন</button>
  <span class="sp"></span>${owner()?`<button class="btn ${m.status==='active'?'red':''}" id="s_sus">${m.status==='active'?'দোকান সাময়িক বন্ধ':'আবার চালু করুন'}</button>`:''}</div></div>
- ${owner()?`<div class="card"><h3>এই দোকানের লগইন ইউজার</h3><p class="hint">দোকানের মালিক/কর্মী শুধু এই দোকানের পেমেন্ট দেখতে পারবে।</p><div id="us"></div><div class="grid g3" style="gap:10px;margin-top:10px"><input id="u_em" placeholder="ইমেইল"><input id="u_nm" placeholder="নাম"><input id="u_pw" type="password" placeholder="পাসওয়ার্ড (১০+)"></div><div style="margin-top:10px"><button class="btn sm" id="u_add">${I('plus')} ইউজার যোগ করুন</button></div></div>`:''}`;
+ ${admin()?`<div class="card"><h3>এই দোকানের লগইন ইউজার</h3><p class="hint">দোকানের মালিক/কর্মী শুধু এই দোকানের পেমেন্ট দেখতে পারবে।</p><div id="us"></div><div class="grid g3" style="gap:10px;margin-top:10px"><input id="u_em" placeholder="ইমেইল"><input id="u_nm" placeholder="নাম"><input id="u_pw" type="password" placeholder="পাসওয়ার্ড (১০+)"></div><div style="margin-top:10px"><button class="btn sm" id="u_add">${I('plus')} ইউজার যোগ করুন</button></div></div>`:''}`;
  $('#s_save').onclick=async()=>{await api('PATCH','/api/merchants/'+m.id,{name:$('#s_name').value,site_url:$('#s_site').value,allowed_hosts:$('#s_hosts').value,webhook_url:$('#s_wh').value,logo_url:$('#s_logo').value,brand_color:$('#s_color').value});await reloadM();toast('সংরক্ষণ হয়েছে');render()};
  $('#s_test').onclick=async()=>{await api('POST',`/api/merchants/${m.id}/webhook-test`,{});toast('পাঠানো হয়েছে — Webhook লগ দেখুন')};
  $('#s_rot').onclick=async()=>{if(!await sure('পুরনো secret আর কাজ করবে না — সাইটে নতুনটা বসাতে হবে।'))return;const r=await api('POST',`/api/merchants/${m.id}/webhook-secret`,{});modal(`<h3>নতুন Webhook secret</h3>${cpBox(r.webhook_secret)}<p class="mut">আপনার সাইটের সেটিংসে বসান। এটা আর দেখানো হবে না।</p><div class="mft"><button class="btn" data-close>ঠিক আছে</button></div>`)};
@@ -332,10 +351,18 @@ async merchants(){
  $('#main').innerHTML=`<div class="grid g3">${S.merchants.map(m=>`<div class="lc"><div class="row"><div class="logo" style="width:40px;height:40px;background:${esc(m.brand_color||'#0f766e')};box-shadow:none">${m.logo_url?`<img src="${esc(m.logo_url)}" style="width:100%;height:100%;object-fit:contain;border-radius:11px;background:#fff">`:esc(m.name[0])}</div><div class="sp"><h4>${esc(m.name)}</h4><div class="mut sm">${esc((m.site_url||'').replace(/^https?:\/\//,''))}</div></div>${m.status==='active'?pill('active'):pill('inactive')}</div>
   <div class="mono mut">${m.id}</div><div class="acts"><button class="btn sm" data-open="${m.id}">খুলুন</button></div></div>`).join('')||empty('🏪','কোনো দোকান নেই')}</div>`;
  $$('[data-open]').forEach(b=>b.onclick=()=>{S.all=false;S.merchant=S.merchants.find(m=>m.id===b.dataset.open);localStorage.setItem('ph_m',S.merchant.id);location.hash='overview'});
- $('#nm').onclick=()=>{const d=modal(`<h3>নতুন দোকান</h3><p class="mut">আপনার প্রতিটা সাইট একটা করে দোকান।</p><label>নাম</label><input id="n_name" placeholder="যেমন: PartsBazar"><label>ওয়েবসাইট</label><input id="n_site" placeholder="https://partsbazar.store"><label>Allowed domains</label><input id="n_hosts" placeholder="partsbazar.store"><label>Webhook URL (ঐচ্ছিক)</label><input id="n_wh" placeholder="https://…"><div class="mft"><button class="btn gh" data-close>বাতিল</button><button class="btn" id="n_go">তৈরি করুন</button></div>`);
+ $('#nm').onclick=()=>{const d=modal(`<h3>নতুন দোকান</h3><p class="mut">আপনার প্রতিটা ওয়েবসাইট, ফেসবুক পেজ বা শাখা একটা করে দোকান — প্রতিটার হিসাব আলাদা থাকবে।</p><label>নাম</label><input id="n_name" placeholder="যেমন: PartsBazar"><label>ওয়েবসাইট</label><input id="n_site" placeholder="https://partsbazar.store"><label>Allowed domains</label><input id="n_hosts" placeholder="partsbazar.store"><label>Webhook URL (ঐচ্ছিক)</label><input id="n_wh" placeholder="https://…"><div class="mft"><button class="btn gh" data-close>বাতিল</button><button class="btn" id="n_go">তৈরি করুন</button></div>`);
   d.querySelector('#n_site').onblur=e=>{const h=d.querySelector('#n_hosts');if(!h.value)h.value=e.target.value.replace(/^https?:\/\//,'').replace(/\/.*$/,'')};
   d.querySelector('#n_go').onclick=async()=>{const r=await api('POST','/api/merchants',{name:d.querySelector('#n_name').value,site_url:d.querySelector('#n_site').value,allowed_hosts:d.querySelector('#n_hosts').value,webhook_url:d.querySelector('#n_wh').value});d.remove();
    await reloadM();S.all=false;S.merchant=S.merchants.find(m=>m.id===r.id);localStorage.setItem('ph_m',r.id);location.hash='methods';modal(`<h3>✅ দোকান তৈরি হয়েছে</h3><label>Webhook secret (একবারই দেখানো হবে)</label>${cpBox(r.webhook_secret)}<p class="mut">এবার পেমেন্ট মাধ্যম চালু করুন।</p><div class="mft"><button class="btn" data-close>ঠিক আছে</button></div>`)}}},
+
+async orgs(){
+ if(!owner())return;const rows=await api('GET','/api/orgs');
+ bx(`<span class="mut sm">${rows.length}টি অ্যাকাউন্ট</span>`);
+ $('#main').innerHTML=`<div class="card"><p class="hint">PayHub-এ যারা অ্যাকাউন্ট খুলেছে। নিয়ম ভাঙলে স্থগিত করুন — তাদের সব দোকানের চেকআউট বন্ধ হয়ে যাবে।</p><div class="tw"><table><tr><th>অ্যাকাউন্ট</th><th>ইমেইল / ফোন</th><th>দোকান</th><th>লাইভ পেমেন্ট</th><th>খোলা হয়েছে</th><th>অবস্থা</th><th></th></tr>
+ ${rows.map(o=>`<tr><td><b>${esc(o.name)}</b><div class="mono mut">${o.id}</div></td><td>${esc(o.email||'')}<div class="mut sm">${esc(o.phone||'')}</div></td><td>${o.shops}</td><td>${o.paid_n}টি · ${tk(o.paid_s/100)}</td><td>${dd(o.created)}</td><td>${o.status==='active'?pill('active'):pill('inactive','স্থগিত')}</td>
+ <td style="text-align:right">${o.id==='org_main'?'<span class="mut sm">আপনার</span>':`<button class="btn sm ${o.status==='active'?'red':''}" data-os="${o.id}" data-st="${o.status==='active'?'suspended':'active'}">${o.status==='active'?'স্থগিত':'চালু করুন'}</button>`}</td></tr>`).join('')}</table></div></div>`;
+ $$('[data-os]').forEach(b=>b.onclick=async()=>{if(b.dataset.st==='suspended'&&!await sure('এই অ্যাকাউন্ট স্থগিত করবেন? তাদের সব দোকানের পেমেন্ট পেজ বন্ধ হয়ে যাবে এবং লগইন বাতিল হবে।'))return;await api('PATCH','/api/orgs/'+b.dataset.os,{status:b.dataset.st});toast('হয়েছে');PAGES.orgs()})},
 
 async audit(){
  const rows=await api('GET','/api/audit');
@@ -349,6 +376,23 @@ async account(){
  if($('#t_st'))$('#t_st').onclick=async()=>{const r=await api('POST','/api/me/totp/start',{});$('#t_st').remove();$('#t_box').innerHTML=`<p>Authenticator অ্যাপে "Enter a setup key" দিয়ে এই কোড বসান:</p>${cpBox(r.secret)}<label>অ্যাপে দেখানো ৬ অঙ্কের কোড</label><input id="t_c" inputmode="numeric" maxlength="6"><div style="margin-top:12px"><button class="btn" id="t_ok">নিশ্চিত করুন</button></div>`;bindCopy();
   $('#t_ok').onclick=async()=>{await api('POST','/api/me/totp/enable',{code:$('#t_c').value});toast('2FA চালু হয়েছে');S.me.user.totp=1;PAGES.account()}}},
 };
+
+// ---------- onboarding ----------
+function onboard(st){
+ const steps=[['profile','দোকানের তথ্য ও লোগো','চেকআউট পেজে আপনার নাম, লোগো আর রং দেখাবে — কাস্টমারের বিশ্বাস বাড়ে।','settings','তথ্য দিন'],
+  ['methods','পেমেন্ট মাধ্যম বসান','আপনার bKash/Nagad/Rocket নম্বর আর ব্যাংক অ্যাকাউন্ট দিন — টাকা সরাসরি সেখানে যাবে।','methods','নম্বর বসান'],
+  ['phone','SMS অ্যাপ যুক্ত করুন','যে ফোনে টাকা আসার SMS আসে সেখানে অ্যাপ বসালে পেমেন্ট নিজে থেকে যাচাই হবে।','devices','ফোন যুক্ত করুন'],
+  ['connect','পেমেন্ট নেওয়া শুরু করুন','একটা পেমেন্ট লিংক বানান, অথবা API key নিয়ে ওয়েবসাইটে যুক্ত করুন।','links','লিংক বানান'],
+  ['first','প্রথম পেমেন্ট','নিজে ১০ টাকা পাঠিয়ে দেখুন সব ঠিকমতো কাজ করছে কিনা।','links','পরীক্ষা করুন']];
+ const done=steps.filter(x=>st[x[0]]).length;const next=steps.find(x=>!st[x[0]]);
+ return `<div class="card" style="border:1.5px solid #99f6e4;background:linear-gradient(180deg,#f0fdfa,#fff)"><div class="ch"><h3>🚀 শুরু করুন — ${done}/${steps.length} ধাপ সম্পন্ন</h3><span class="mut sm">${S.merchant?esc(S.merchant.name):''}</span></div>
+ <div class="mb"><div class="tr" style="height:10px"><div style="width:${done/steps.length*100}%;background:var(--c)"></div></div></div>
+ <div class="grid" style="gap:8px;margin-top:12px">${steps.map((x,i)=>{const ok=st[x[0]],cur=next&&next[0]===x[0];return `<div class="row" style="flex-wrap:nowrap;padding:10px 12px;border-radius:12px;${cur?'background:#fff;border:1px solid var(--line)':''}"><span style="width:28px;height:28px;border-radius:50%;flex:none;display:grid;place-items:center;font-weight:700;${ok?'background:#16a34a;color:#fff':'background:#e2e8f0;color:#475569'}">${ok?'✓':i+1}</span><div class="sp"><b style="${ok?'text-decoration:line-through;color:#64748b':''}">${x[1]}</b>${cur?`<div class="mut sm">${x[2]}</div>`:''}</div>${ok?'':`<a class="btn sm ${cur?'':'gh'}" href="#${x[3]}">${x[4]}</a>`}</div>`}).join('')}</div></div>`}
+function welcome(){
+ modal(`<div style="text-align:center"><div style="font-size:52px">🎉</div><h3 style="font-size:22px">PayHub-এ স্বাগতম, ${esc(S.me.user.name||'')}!</h3><p class="mut" style="line-height:1.8">আপনার অ্যাকাউন্ট আর প্রথম দোকান <b>${esc(S.merchant?.name||'')}</b> তৈরি হয়ে গেছে। কয়েকটা ছোট ধাপ শেষ করলেই পেমেন্ট নেওয়া শুরু করতে পারবেন — সারসংক্ষেপ পাতায় গাইড দেখাচ্ছে।</p>
+ <div class="grid g3" style="gap:10px;text-align:left;margin:16px 0">${[['💳','নম্বর বসান','আপনার bKash/Nagad/ব্যাংক'],['📱','SMS অ্যাপ','অটো-যাচাইয়ের জন্য'],['🔗','লিংক শেয়ার','ফেসবুক/WhatsApp-এ']].map(x=>`<div style="border:1px solid var(--line);border-radius:12px;padding:12px"><div style="font-size:24px">${x[0]}</div><b>${x[1]}</b><div class="mut sm">${x[2]}</div></div>`).join('')}</div>
+ <p class="mut sm">টিপ: <b>টেস্ট</b> মোডে নিশ্চিন্তে পরীক্ষা করুন, আসল টাকা কাটবে না। নিরাপত্তার জন্য অ্যাকাউন্ট পাতা থেকে 2FA চালু করুন।</p></div>
+ <div class="mft"><a class="btn" href="#methods" data-close>প্রথম ধাপ: নম্বর বসান →</a></div>`)}
 
 // ---------- payment links & invoices ----------
 async function linkList(kind){

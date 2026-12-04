@@ -129,7 +129,8 @@ export async function deliverOne(env, id) {
 export async function tryMatchManual(env, ctx, p) {
   if (!p.manual || FINAL.includes(p.status)) return false;
   const { channel, trx } = p.manual;
-  const s = await one(env, "SELECT * FROM sms_inbox WHERE merchant_id IN (?, '*') AND trx=? AND matched_payment IS NULL ORDER BY id", p.merchant_id, trx);
+  const mo = await one(env, 'SELECT org_id FROM merchants WHERE id=?', p.merchant_id);
+  const s = await one(env, 'SELECT * FROM sms_inbox WHERE merchant_id IN (?, ?) AND trx=? AND matched_payment IS NULL ORDER BY id', p.merchant_id, 'org:' + (mo?.org_id || 'none'), trx);
   if (!s) return false;
   if (s.channel !== channel) { await event(env, p, 'manual.channel_mismatch', { sms: s.channel, given: channel }); return false; }
   // Short payment: keep it in "verifying" for a human to decide (customer may top up or need a refund).
@@ -190,7 +191,7 @@ export async function notify(env, ctx, p, type) {
   const trx = p.provider_trx || (p.manual ? `${p.manual.channel}:${p.manual.trx}` : '');
   const text = [`${n[0]} <b>${n[1]}</b>${p.mode === 'test' ? ' (টেস্ট)' : ''}`, `🏪 ${tgEsc(m?.name)}`, `💰 <b>${tk(p.amount)}</b>${type === 'payment.refunded' ? ` (রিফান্ড মোট ${tk(p.refunded)})` : ''}`,
     `🧾 অর্ডার: ${tgEsc(p.order_id)}`, p.method ? `💳 ${tgEsc(p.method)}${trx ? ' · <code>' + tgEsc(trx) + '</code>' : ''}` : '',
-    cu.name || cu.phone ? `👤 ${tgEsc(cu.name || '')} ${tgEsc(cu.phone || '')}` : '', `🔗 ${env.PUBLIC_URL}/#pay=${p.id}`].filter(Boolean).join('\n');
+    cu.name || cu.phone ? `👤 ${tgEsc(cu.name || '')} ${tgEsc(cu.phone || '')}` : '', `🔗 ${env.PUBLIC_URL}/app#pay=${p.id}`].filter(Boolean).join('\n');
   const job = tgSend(c.token, c.chat_id, text).catch((e) => event(env, p, 'telegram.error', { error: String(e.message).slice(0, 200) }));
   if (ctx?.waitUntil) ctx.waitUntil(job); else await job;
 }

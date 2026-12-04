@@ -10,6 +10,9 @@ import { checkoutPage, resultPage } from './ui/checkout.js';
 import DASHBOARD from './ui/dashboard.html';
 import SDK from './ui/sdk.js.txt';
 import DOCS from './ui/docs.html';
+import LANDING from './ui/landing.html';
+import LEGAL from './ui/legal.html';
+import { TERMS, PRIVACY } from './ui/legal.js';
 
 const PAY_TTL = 30 * 60 * 1000; // checkout link lifetime
 const SESSION_TTL = 12 * 3600 * 1000;
@@ -71,9 +74,26 @@ async function sessionUser(env, req) {
   if (!tok) return null;
   const s = await one(env, 'SELECT * FROM sessions WHERE token_hash=? AND expires>?', await sha256(tok), now());
   if (!s) return null;
-  return one(env, 'SELECT id,email,name,role,merchant_id,totp_secret IS NOT NULL AS totp FROM users WHERE id=?', s.user_id);
+  const u = await one(env, 'SELECT id,email,name,role,merchant_id,org_id,totp_secret IS NOT NULL AS totp FROM users WHERE id=?', s.user_id);
+  if (!u) return null;
+  const org = u.org_id ? await one(env, 'SELECT id,name,status,plan FROM orgs WHERE id=?', u.org_id) : null;
+  u.org = org;
+  if (u.role === 'owner') u.mids = null;
+  else if (u.role === 'admin') u.mids = (await all(env, 'SELECT id FROM merchants WHERE org_id=?', u.org_id)).map((r) => r.id);
+  else u.mids = u.merchant_id ? [u.merchant_id] : [];
+  return u;
 }
-const canSee = (u, merchantId) => u && (u.role === 'owner' || u.merchant_id === merchantId);
+const canSee = (u, merchantId) => u && (u.role === 'owner' || (u.mids || []).includes(merchantId));
+const isAdmin = (u) => u.role === 'owner' || u.role === 'admin';
+/** SQL filter limiting rows to the shops this user may see (optionally one shop). */
+function scope(u, mid, col = 'merchant_id') {
+  if (u.role === 'owner') return mid ? [`${col}=?`, [mid]] : ['1=1', []];
+  if (mid) { if (!u.mids.includes(mid)) throw Object.assign(new Error('forbidden'), { status: 403 }); return [`${col}=?`, [mid]]; }
+  if (!u.mids.length) return ['1=0', []];
+  return [`${col} IN (${u.mids.map(() => '?').join(',')})`, [...u.mids]];
+}
+const orgKey = (orgId) => 'org:' + (orgId || 'none');
+const MAX_SHOPS = 25;
 
 // ---------------- payments ----------------
 async function loadPayment(env, pid) { return rowToPayment(await one(env, 'SELECT * FROM payments WHERE id=?', pid)); }
@@ -204,11 +224,40 @@ async function dashApi(env, ctx, req, url, p) {
     if (!env.SETUP_TOKEN || !safeEq(b.token, env.SETUP_TOKEN)) return E('ভুল সেটআপ টোকেন', 403);
     if (String(b.password || '').length < 10) return E('পাসওয়ার্ড কমপক্ষে ১০ অক্ষর');
     const uid = newId('usr');
-    await run(env, "INSERT INTO users(id,email,name,pass_hash,role,created) VALUES(?,?,?,?,'owner',?)", uid, String(b.email).toLowerCase().trim(), b.name || 'Owner', await hashPassword(b.password), now());
+    await run(env, "INSERT OR IGNORE INTO orgs(id,name,status,plan,created) VALUES('org_main','PayHub (মালিক)','active','owner',?)", now());
+    await run(env, "INSERT INTO users(id,email,name,pass_hash,role,org_id,created) VALUES(?,?,?,?,'owner','org_main',?)", uid, String(b.email).toLowerCase().trim(), b.name || 'Owner', await hashPassword(b.password), now());
     await audit(env, { id: uid }, null, 'setup', null, ip);
     return J({ ok: true });
   }
-  if (p === '/api/status' && method === 'GET') return J({ setup: !!(await one(env, "SELECT id FROM users WHERE role='owner'")) });
+  if (p === '/api/status' && method === 'GET') return J({ setup: !!(await one(env, "SELECT id FROM users WHERE role='owner'")), signup_open: env.SIGNUP_OPEN !== 'false' });
+
+  if (p === '/api/signup' && method === 'POST') {
+    if (env.SIGNUP_OPEN === 'false') return E('এই মুহূর্তে নতুন অ্যাকাউন্ট খোলা বন্ধ আছে', 403);
+    if (await limited(env, 'signup:' + ip, 4, 3600)) return E('অনেকবার চেষ্টা হয়েছে, এক ঘণ্টা পর আবার চেষ্টা করুন', 429);
+    if (b.website) return E('invalid', 400); // honeypot field — bots fill it
+    const email = String(b.email || '').toLowerCase().trim();
+    const name = String(b.name || '').trim().slice(0, 80);
+    const shop = String(b.shop || '').trim().slice(0, 80);
+    const phone = String(b.phone || '').replace(/[^\d+]/g, '').slice(0, 15);
+    if (!/^[^\s@]{1,64}@[^\s@]{1,255}\.[a-z]{2,}$/i.test(email)) return E('সঠিক ইমেইল দিন');
+    if (!name) return E('আপনার নাম দিন');
+    if (!shop) return E('দোকান / ব্যবসার নাম দিন');
+    if (!/^(\+?88)?01[3-9]\d{8}$/.test(phone)) return E('সঠিক মোবাইল নম্বর দিন (01XXXXXXXXX)');
+    if (String(b.password || '').length < 10) return E('পাসওয়ার্ড কমপক্ষে ১০ অক্ষর');
+    if (!b.agree) return E('শর্তাবলীতে সম্মতি দিন');
+    if (await one(env, 'SELECT id FROM users WHERE email=?', email)) return E('এই ইমেইলে আগেই অ্যাকাউন্ট আছে — লগইন করুন', 409);
+    const oid = newId('org'), uid = newId('usr'), mid = newId('mer'), ws = await newWebhookSecret(env), t = now();
+    const site = String(b.site_url || '').trim().slice(0, 200);
+    const host = site.replace(/^https?:\/\//, '').replace(/\/.*$/, '').toLowerCase();
+    await run(env, 'INSERT INTO orgs(id,name,phone,status,plan,created) VALUES(?,?,?,?,?,?)', oid, shop, phone, 'active', 'free', t);
+    await run(env, "INSERT INTO users(id,email,name,pass_hash,role,org_id,created) VALUES(?,?,?,?,'admin',?,?)", uid, email, name, await hashPassword(b.password), oid, t);
+    await run(env, 'INSERT INTO merchants(id,org_id,name,site_url,allowed_hosts,webhook_secret,brand_color,created) VALUES(?,?,?,?,?,?,?,?)',
+      mid, oid, shop, site ? (/^https?:\/\//.test(site) ? site : 'https://' + site) : null, JSON.stringify(host ? [host] : []), ws.sealed, '#0f766e', t);
+    await audit(env, { id: uid }, mid, 'signup', email, ip);
+    const tok = rand(40);
+    await run(env, 'INSERT INTO sessions(token_hash,user_id,expires,ip,ua) VALUES(?,?,?,?,?)', await sha256(tok), uid, t + SESSION_TTL, ip, (req.headers.get('User-Agent') || '').slice(0, 200));
+    return J({ ok: true, merchant_id: mid }, 201, { 'Set-Cookie': `ph_s=${tok}; Path=/; HttpOnly; Secure; SameSite=Strict; Max-Age=${SESSION_TTL / 1000}` });
+  }
 
   if (p === '/api/login' && method === 'POST') {
     if (await limited(env, 'login:' + ip, 15, 900)) return E('অনেকবার চেষ্টা হয়েছে, ১৫ মিনিট পর আবার চেষ্টা করুন', 429);
@@ -235,11 +284,12 @@ async function dashApi(env, ctx, req, url, p) {
   const u = await sessionUser(env, req);
   if (!u) return E('লগইন করুন', 401, 'unauthenticated');
   const owner = u.role === 'owner';
+  if (!owner && u.org?.status === 'suspended' && p !== '/api/me' && p !== '/api/logout') return E('আপনার অ্যাকাউন্ট সাময়িক স্থগিত আছে — সাপোর্টে যোগাযোগ করুন', 403, 'suspended');
   const mustSee = (mid) => { if (!canSee(u, mid)) throw Object.assign(new Error('forbidden'), { status: 403 }); };
   const seg = p.split('/').filter(Boolean); // ['api', ...]
 
   if (p === '/api/logout') { await run(env, 'DELETE FROM sessions WHERE token_hash=?', await sha256(cookie(req, 'ph_s'))); return J({ ok: true }, 200, { 'Set-Cookie': 'ph_s=; Path=/; Max-Age=0; Secure; HttpOnly; SameSite=Strict' }); }
-  if (p === '/api/me') return J({ user: u, providers: Object.values(PROVIDERS).map((x) => ({ id: x.id, name: x.name, kind: x.kind, fields: x.fields, sandbox: !!x.sandbox })), upcoming: UPCOMING, channels: CHANNELS, api_url: env.API_URL, public_url: env.PUBLIC_URL });
+  if (p === '/api/me') return J({ user: { ...u, mids: undefined }, signup_open: env.SIGNUP_OPEN !== 'false', providers: Object.values(PROVIDERS).map((x) => ({ id: x.id, name: x.name, kind: x.kind, fields: x.fields, sandbox: !!x.sandbox })), upcoming: UPCOMING, channels: CHANNELS, api_url: env.API_URL, public_url: env.PUBLIC_URL });
   if (p === '/api/me/password' && method === 'POST') {
     const full = await one(env, 'SELECT * FROM users WHERE id=?', u.id);
     if (!(await checkPassword(String(b.old || ''), full.pass_hash))) return E('পুরনো পাসওয়ার্ড ভুল', 403);
@@ -267,16 +317,18 @@ async function dashApi(env, ctx, req, url, p) {
 
   // Merchants
   if (p === '/api/merchants' && method === 'GET') {
-    const rows = owner ? await all(env, 'SELECT * FROM merchants ORDER BY created DESC') : await all(env, 'SELECT * FROM merchants WHERE id=?', u.merchant_id);
+    const [w, a] = scope(u, null, 'id');
+    const rows = await all(env, `SELECT * FROM merchants WHERE ${w} ORDER BY created DESC`, ...a);
     return J(rows.map(({ webhook_secret, ...m }) => ({ ...m, allowed_hosts: JSON.parse(m.allowed_hosts || '[]') })));
   }
   if (p === '/api/merchants' && method === 'POST') {
-    if (!owner) return E('শুধু মালিক নতুন মার্চেন্ট তৈরি করতে পারে', 403);
+    if (!isAdmin(u)) return E('শুধু অ্যাকাউন্টের মালিক নতুন দোকান তৈরি করতে পারে', 403);
     if (!String(b.name || '').trim()) return E('নাম দিন');
+    if (!owner && (u.mids || []).length >= MAX_SHOPS) return E(`একটা অ্যাকাউন্টে সর্বোচ্চ ${MAX_SHOPS}টা দোকান`, 403);
     const mid = newId('mer'), ws = await newWebhookSecret(env);
     const hosts = [...new Set(String(b.allowed_hosts || '').split(/[\s,]+/).map((h) => h.trim().toLowerCase().replace(/^https?:\/\//, '').replace(/\/.*$/, '')).filter(Boolean))];
-    await run(env, 'INSERT INTO merchants(id,name,site_url,allowed_hosts,webhook_url,webhook_secret,logo_url,brand_color,created) VALUES(?,?,?,?,?,?,?,?,?)',
-      mid, String(b.name).trim(), b.site_url || null, JSON.stringify(hosts), b.webhook_url || null, ws.sealed, b.logo_url || null, b.brand_color || '#0f766e', now());
+    await run(env, 'INSERT INTO merchants(id,org_id,name,site_url,allowed_hosts,webhook_url,webhook_secret,logo_url,brand_color,created) VALUES(?,?,?,?,?,?,?,?,?,?)',
+      mid, u.org_id, String(b.name).trim(), b.site_url || null, JSON.stringify(hosts), b.webhook_url || null, ws.sealed, b.logo_url || null, b.brand_color || '#0f766e', now());
     await audit(env, u, mid, 'merchant.create', b.name, ip);
     return J({ id: mid, webhook_secret: ws.raw }, 201);
   }
@@ -359,15 +411,15 @@ async function dashApi(env, ctx, req, url, p) {
       }
     }
     if (seg[3] === 'devices') {
-      if (method === 'GET') return J(await all(env, "SELECT id,merchant_id,name,paired,last_seen,revoked,created,pair_expires FROM devices WHERE merchant_id IN (?, '*') ORDER BY created DESC", mid));
+      if (method === 'GET') return J(await all(env, "SELECT id,merchant_id,name,paired,last_seen,revoked,created,pair_expires FROM devices WHERE merchant_id IN (?, ?) ORDER BY created DESC", mid, orgKey(m.org_id)));
       if (method === 'POST') {
         const code = String(Math.floor(100000 + Math.random() * 900000)) + '-' + rand(4).toUpperCase();
         const did = newId('dev');
-        await run(env, 'INSERT INTO devices(id,merchant_id,name,secret,pair_code_hash,pair_expires,created) VALUES(?,?,?,?,?,?,?)', did, owner && b.shared ? '*' : mid, String(b.name || 'Phone').slice(0, 60), await seal(env, rand(48)), await sha256(code), now() + 15 * 60 * 1000, now());
+        await run(env, 'INSERT INTO devices(id,merchant_id,name,secret,pair_code_hash,pair_expires,created) VALUES(?,?,?,?,?,?,?)', did, isAdmin(u) && b.shared ? orgKey(m.org_id) : mid, String(b.name || 'Phone').slice(0, 60), await seal(env, rand(48)), await sha256(code), now() + 15 * 60 * 1000, now());
         await audit(env, u, mid, 'device.create', did, ip);
         return J({ id: did, code, api_url: env.API_URL }, 201);
       }
-      if (method === 'DELETE' && seg[4]) { await run(env, `UPDATE devices SET revoked=1 WHERE id=? AND (merchant_id=? ${owner ? "OR merchant_id='*'" : ''})`, seg[4], mid); await audit(env, u, mid, 'device.revoke', seg[4], ip); return J({ ok: true }); }
+      if (method === 'DELETE' && seg[4]) { await run(env, `UPDATE devices SET revoked=1 WHERE id=? AND (merchant_id=? ${isAdmin(u) ? 'OR merchant_id=?' : ''})`, seg[4], mid, ...(isAdmin(u) ? [orgKey(m.org_id)] : [])); await audit(env, u, mid, 'device.revoke', seg[4], ip); return J({ ok: true }); }
     }
     if (seg[3] === 'links') {
       if (method === 'GET' && !seg[4]) {
@@ -430,11 +482,17 @@ async function dashApi(env, ctx, req, url, p) {
         return J([...seen.values()]);
       }
     }
-    if (seg[3] === 'users' && owner) {
+    if (seg[3] === 'users' && isAdmin(u)) {
       if (method === 'GET') return J(await all(env, 'SELECT id,email,name,role,created FROM users WHERE merchant_id=?', mid));
+      if (method === 'DELETE' && seg[4]) {
+        await run(env, "DELETE FROM users WHERE id=? AND merchant_id=? AND role='merchant'", seg[4], mid);
+        await run(env, 'DELETE FROM sessions WHERE user_id=?', seg[4]);
+        await audit(env, u, mid, 'user.delete', seg[4], ip);
+        return J({ ok: true });
+      }
       if (method === 'POST') {
         if (String(b.password || '').length < 10) return E('পাসওয়ার্ড কমপক্ষে ১০ অক্ষর');
-        try { await run(env, "INSERT INTO users(id,email,name,pass_hash,role,merchant_id,created) VALUES(?,?,?,?,'merchant',?,?)", newId('usr'), String(b.email).toLowerCase().trim(), b.name || '', await hashPassword(b.password), mid, now()); }
+        try { await run(env, "INSERT INTO users(id,email,name,pass_hash,role,merchant_id,org_id,created) VALUES(?,?,?,?,'merchant',?,?,?)", newId('usr'), String(b.email).toLowerCase().trim(), b.name || '', await hashPassword(b.password), mid, m.org_id, now()); }
         catch { return E('এই ইমেইল আগেই আছে', 409); }
         await audit(env, u, mid, 'user.create', b.email, ip);
         return J({ ok: true }, 201);
@@ -447,7 +505,7 @@ async function dashApi(env, ctx, req, url, p) {
     const q = url.searchParams, w = [], a = [];
     const csv = p.endsWith('.csv');
     const mid = q.get('merchant');
-    if (!owner) { w.push('merchant_id=?'); a.push(u.merchant_id); } else if (mid) { w.push('merchant_id=?'); a.push(mid); }
+    { const [sw, sa] = scope(u, mid || null); w.push(sw); a.push(...sa); }
     if (q.get('status')) { w.push('status=?'); a.push(q.get('status')); }
     if (q.get('mode')) { w.push('mode=?'); a.push(q.get('mode')); }
     if (q.get('q')) { w.push("(id=? OR order_id=? OR provider_trx LIKE ? OR json_extract(manual,'$.trx')=? OR json_extract(customer,'$.phone')=?)"); const s = q.get('q').trim(); a.push(s, s, '%' + s, s.toUpperCase(), s); }
@@ -457,7 +515,8 @@ async function dashApi(env, ctx, req, url, p) {
     if (q.get('to') && day(q.get('to'), 1)) { w.push('created<?'); a.push(day(q.get('to'), 1)); }
     const rows = await all(env, `SELECT * FROM payments ${w.length ? 'WHERE ' + w.join(' AND ') : ''} ORDER BY created DESC LIMIT ${csv ? 5000 : 50}`, ...a);
     if (csv) {
-      const names = Object.fromEntries((await all(env, 'SELECT id,name FROM merchants')).map((x) => [x.id, x.name]));
+      const [nw, na] = scope(u, null, 'id');
+      const names = Object.fromEntries((await all(env, `SELECT id,name FROM merchants WHERE ${nw}`, ...na)).map((x) => [x.id, x.name]));
       const cell = (v) => { const t = String(v ?? ''); return /[",\n]/.test(t) || /^[=+\-@]/.test(t) ? '"' + (/^[=+\-@]/.test(t) ? "'" : '') + t.replace(/"/g, '""') + '"' : t; };
       const head = ['payment_id', 'date', 'shop', 'order_id', 'amount', 'refunded', 'status', 'mode', 'method', 'trx_id', 'customer', 'phone', 'description'];
       const lines = rows.map((r) => { const c = JSON.parse(r.customer || '{}'); const mn = r.manual ? JSON.parse(r.manual) : null;
@@ -468,11 +527,11 @@ async function dashApi(env, ctx, req, url, p) {
   }
   if (p === '/api/stats' && method === 'GET') {
     const q = url.searchParams;
-    const mid = owner ? q.get('merchant') : u.merchant_id;
+    const mid = q.get('merchant') || (u.role === 'merchant' ? u.merchant_id : null);
     const mode = q.get('mode') === 'test' ? 'test' : 'live';
     const days = [7, 30, 90].includes(+q.get('days')) ? +q.get('days') : 30;
-    const where = mid ? 'AND merchant_id=?' : '';
-    const args = mid ? [mid] : [];
+    const [sw, args] = scope(u, mid);
+    const where = 'AND ' + sw;
     const t = now(), since = t - days * 864e5, prevSince = since - days * 864e5;
     const PAID = "status IN ('paid','refunded','partially_refunded')";
     const sum = (a, b) => one(env, `SELECT COUNT(*) n, COALESCE(SUM(amount),0) s, COALESCE(SUM(refunded),0) r FROM payments WHERE ${PAID} AND mode=? AND paid_at>=? AND paid_at<? ${where}`, mode, a, b, ...args);
@@ -485,11 +544,22 @@ async function dashApi(env, ctx, req, url, p) {
       all(env, `SELECT strftime('%Y-%m-%d', paid_at/1000 + 21600, 'unixepoch') d, COUNT(*) n, SUM(amount) s FROM payments WHERE ${PAID} AND mode=? AND paid_at>=? ${where} GROUP BY d ORDER BY d`, mode, since, ...args),
       all(env, `SELECT * FROM payments WHERE mode=? ${where} ORDER BY created DESC LIMIT 8`, mode, ...args),
     ]);
-    const offline = mid ? await one(env, "SELECT COUNT(*) n FROM devices WHERE merchant_id IN (?, '*') AND paired=1 AND revoked=0 AND (last_seen IS NULL OR last_seen<?)", mid, t - 3600e3) : { n: 0 };
+    const mrow = mid ? await one(env, 'SELECT org_id FROM merchants WHERE id=?', mid) : null;
+    const offline = mid ? await one(env, 'SELECT COUNT(*) n FROM devices WHERE merchant_id IN (?, ?) AND paired=1 AND revoked=0 AND (last_seen IS NULL OR last_seen<?)', mid, orgKey(mrow?.org_id), t - 3600e3) : { n: 0 };
     const links = mid ? await one(env, "SELECT COUNT(*) n FROM links WHERE merchant_id=? AND status='active'", mid) : { n: 0 };
+    let setup = null;
+    if (mid) { // onboarding checklist for this shop
+      const mm = await one(env, 'SELECT name,logo_url,site_url FROM merchants WHERE id=?', mid);
+      const methods = await one(env, "SELECT COUNT(*) n FROM provider_configs WHERE merchant_id=? AND mode='live' AND enabled=1", mid);
+      const dev = await one(env, 'SELECT COUNT(*) n FROM devices WHERE merchant_id IN (?, ?) AND paired=1 AND revoked=0', mid, orgKey(mrow?.org_id));
+      const keys = await one(env, 'SELECT COUNT(*) n FROM api_keys WHERE merchant_id=? AND revoked=0', mid);
+      const lk = await one(env, 'SELECT COUNT(*) n FROM links WHERE merchant_id=?', mid);
+      const anyPay = await one(env, "SELECT COUNT(*) n FROM payments WHERE merchant_id=? AND status IN ('paid','refunded','partially_refunded')", mid);
+      setup = { profile: !!(mm?.logo_url || mm?.site_url), methods: methods.n > 0, phone: dev.n > 0, connect: keys.n + lk.n > 0, first: anyPay.n > 0 };
+    }
     return J({ days, mode, cur, prev, today, month: cur, tried: tried.n, verifying: verifying.n, by_method: byMethod, daily,
       recent: recent.map((r) => ({ ...publicPayment(rowToPayment(r)), merchant_id: r.merchant_id, manual: r.manual ? JSON.parse(r.manual) : null })),
-      devices_offline: offline.n, links_active: links.n });
+      devices_offline: offline.n, links_active: links.n, setup });
   }
   if (seg[1] === 'payments' && seg[2]) {
     const pay = await loadPayment(env, seg[2]);
@@ -523,15 +593,15 @@ async function dashApi(env, ctx, req, url, p) {
     if (seg[3] === 'refund' && method === 'POST') return refund(env, ctx, pay, b, u, ip);
   }
   if (p === '/api/sms' && method === 'GET') {
-    const mid = owner ? url.searchParams.get('merchant') : u.merchant_id;
-    const rows = mid ? await all(env, "SELECT id,channel,sender,amount,trx,payer,received_at,matched_payment,created FROM sms_inbox WHERE merchant_id IN (?, '*') ORDER BY id DESC LIMIT 100", mid)
-      : await all(env, 'SELECT id,merchant_id,channel,sender,amount,trx,payer,received_at,matched_payment,created FROM sms_inbox ORDER BY id DESC LIMIT 100');
+    const mid = url.searchParams.get('merchant') || null;
+    const [sw, sa] = scope(u, mid);
+    const orgs = owner && !mid ? [] : [...new Set((await all(env, `SELECT DISTINCT org_id FROM merchants WHERE ${scope(u, mid, 'id')[0]}`, ...scope(u, mid, 'id')[1])).map((r) => orgKey(r.org_id)))];
+    const rows = await all(env, `SELECT id,merchant_id,channel,sender,amount,trx,payer,received_at,matched_payment,created FROM sms_inbox WHERE (${sw})${orgs.length ? ` OR merchant_id IN (${orgs.map(() => '?').join(',')})` : ''} ORDER BY id DESC LIMIT 100`, ...sa, ...orgs);
     return J(rows);
   }
   if (p === '/api/webhooks' && method === 'GET') {
-    const mid = owner ? url.searchParams.get('merchant') : u.merchant_id;
-    return J(mid ? await all(env, 'SELECT id,payment_id,event,attempts,last_status,last_error,done,created FROM webhook_queue WHERE merchant_id=? ORDER BY id DESC LIMIT 100', mid)
-      : await all(env, 'SELECT id,merchant_id,payment_id,event,attempts,last_status,last_error,done,created FROM webhook_queue ORDER BY id DESC LIMIT 100'));
+    const [sw, sa] = scope(u, url.searchParams.get('merchant') || null);
+    return J(await all(env, `SELECT id,merchant_id,payment_id,event,attempts,last_status,last_error,done,created FROM webhook_queue WHERE ${sw} ORDER BY id DESC LIMIT 100`, ...sa));
   }
   if (seg[1] === 'webhooks' && seg[3] === 'retry' && method === 'POST') {
     const w = await one(env, 'SELECT * FROM webhook_queue WHERE id=?', +seg[2]);
@@ -541,7 +611,26 @@ async function dashApi(env, ctx, req, url, p) {
     return J(await one(env, 'SELECT attempts,last_status,last_error,done FROM webhook_queue WHERE id=?', w.id));
   }
   if (p === '/api/audit' && method === 'GET') {
-    return J(owner ? await all(env, 'SELECT * FROM audit ORDER BY id DESC LIMIT 200') : await all(env, 'SELECT * FROM audit WHERE merchant_id=? ORDER BY id DESC LIMIT 200', u.merchant_id));
+    if (owner) return J(await all(env, 'SELECT * FROM audit ORDER BY id DESC LIMIT 200'));
+    const [sw, sa] = scope(u, null);
+    return J(await all(env, `SELECT * FROM audit WHERE ${sw} OR user_id=? ORDER BY id DESC LIMIT 200`, ...sa, u.id));
+  }
+  // Platform owner: every account
+  if (p === '/api/orgs' && method === 'GET' && owner) {
+    return J(await all(env, `SELECT o.*, (SELECT email FROM users WHERE org_id=o.id AND role IN ('admin','owner') ORDER BY created LIMIT 1) email,
+      (SELECT COUNT(*) FROM merchants WHERE org_id=o.id) shops,
+      (SELECT COUNT(*) FROM payments p JOIN merchants m ON m.id=p.merchant_id WHERE m.org_id=o.id AND p.mode='live' AND p.status IN ('paid','refunded','partially_refunded')) paid_n,
+      (SELECT COALESCE(SUM(p.amount),0) FROM payments p JOIN merchants m ON m.id=p.merchant_id WHERE m.org_id=o.id AND p.mode='live' AND p.status IN ('paid','refunded','partially_refunded')) paid_s
+      FROM orgs o ORDER BY o.created DESC LIMIT 500`));
+  }
+  if (seg[1] === 'orgs' && seg[2] && method === 'PATCH' && owner) {
+    if (seg[2] === 'org_main') return E('নিজের অ্যাকাউন্ট বন্ধ করা যায় না');
+    const st = b.status === 'suspended' ? 'suspended' : 'active';
+    await run(env, 'UPDATE orgs SET status=? WHERE id=?', st, seg[2]);
+    await run(env, 'UPDATE merchants SET status=? WHERE org_id=?', st, seg[2]);
+    if (st === 'suspended') await run(env, 'DELETE FROM sessions WHERE user_id IN (SELECT id FROM users WHERE org_id=?)', seg[2]);
+    await audit(env, u, null, 'org.' + st, seg[2], ip);
+    return J({ ok: true });
   }
   return E('not found', 404);
 }
@@ -582,7 +671,8 @@ async function telegramCron(env, t) {
     if (!m) continue;
     const nm = m.name.replace(/[<>&]/g, '');
     if (c.events?.device) {
-      const off = await all(env, "SELECT id,name,last_seen FROM devices WHERE merchant_id IN (?, '*') AND paired=1 AND revoked=0 AND last_seen<? AND id NOT IN (SELECT substr(k,8) FROM settings WHERE k LIKE 'devoff:%')", mid, t - 2 * 3600e3);
+      const mo = await one(env, 'SELECT org_id FROM merchants WHERE id=?', mid);
+      const off = await all(env, "SELECT id,name,last_seen FROM devices WHERE merchant_id IN (?, ?) AND paired=1 AND revoked=0 AND last_seen<? AND id NOT IN (SELECT substr(k,8) FROM settings WHERE k LIKE 'devoff:%')", mid, orgKey(mo?.org_id), t - 2 * 3600e3);
       for (const d of off) {
         await run(env, 'INSERT OR REPLACE INTO settings(k,v) VALUES(?,?)', 'devoff:' + d.id, String(t));
         await tgSend(c.token, c.chat_id, `📵 <b>SMS ফোন সংযোগহীন</b>\n🏪 ${nm}\n📱 ${String(d.name).replace(/[<>&]/g, '')} — ২ ঘণ্টার বেশি সাড়া নেই।\nফোনে ইন্টারনেট ও PayHub SMS অ্যাপ চালু আছে কিনা দেখুন, নইলে ম্যানুয়াল পেমেন্ট অটো-যাচাই হবে না।`).catch(() => {});
@@ -708,7 +798,7 @@ export default {
         const d = await one(env, 'SELECT * FROM devices WHERE pair_code_hash=? AND paired=0 AND revoked=0 AND pair_expires>?', await sha256(String(b.code || '').trim().toUpperCase()), now());
         if (!d) return E('কোড ভুল বা মেয়াদ শেষ', 403);
         await run(env, 'UPDATE devices SET paired=1, pair_code_hash=NULL, name=COALESCE(?,name), last_seen=? WHERE id=?', b.name ? String(b.name).slice(0, 60) : null, now(), d.id);
-        const mer = d.merchant_id === '*' ? { name: 'সব দোকান' } : await one(env, 'SELECT name FROM merchants WHERE id=?', d.merchant_id);
+        const mer = d.merchant_id.startsWith('org:') ? { name: 'সব দোকান' } : await one(env, 'SELECT name FROM merchants WHERE id=?', d.merchant_id);
         await audit(env, null, d.merchant_id, 'device.pair', d.id, ip);
         return J({ device_id: d.id, secret: await open(env, d.secret), merchant: mer.name });
       }
@@ -726,8 +816,8 @@ export default {
           .bind(d.merchant_id, d.id, parsed.channel, String(b.sender).slice(0, 30), bh, String(b.body).slice(0, 600), parsed.amount, parsed.trx, parsed.payer, +b.received_at || now(), now()).first();
         if (!ins) return J({ ok: true, duplicate: true });
         // Match to a waiting payment with the same TrxID.
-        const waiting = d.merchant_id === '*'
-          ? await all(env, "SELECT * FROM payments WHERE status='verifying' AND json_extract(manual,'$.trx')=?", parsed.trx)
+        const waiting = d.merchant_id.startsWith('org:')
+          ? await all(env, "SELECT p.* FROM payments p JOIN merchants m ON m.id=p.merchant_id WHERE m.org_id=? AND p.status='verifying' AND json_extract(p.manual,'$.trx')=?", d.merchant_id.slice(4), parsed.trx)
           : await all(env, "SELECT * FROM payments WHERE merchant_id=? AND status='verifying' AND json_extract(manual,'$.trx')=?", d.merchant_id, parsed.trx);
         let matched = null;
         for (const w of waiting) if (await tryMatchManual(env, ctx, rowToPayment(w))) { matched = w.id; break; }
@@ -737,7 +827,9 @@ export default {
       // ---- static / UI ----
       if (p === '/sdk.js') return new Response(SDK.replaceAll('__PUBLIC_URL__', env.PUBLIC_URL), { headers: { 'Content-Type': 'application/javascript; charset=utf-8', 'Cache-Control': 'public, max-age=3600', 'Access-Control-Allow-Origin': '*', ...SEC } });
       if (p === '/docs') { const n = rand(16); return html(DOCS.replaceAll('__API_URL__', env.API_URL).replaceAll('__PUBLIC_URL__', env.PUBLIC_URL).replaceAll('__NONCE__', n), n); }
-      if (p === '/' || p === '/dashboard') { const n = rand(16); return html(DASHBOARD.replaceAll('__NONCE__', n), n); }
+      if (p === '/') { const n = rand(16); return html(LANDING.replaceAll('__NONCE__', n), n); }
+      if (p === '/app' || p === '/dashboard') { const n = rand(16); return html(DASHBOARD.replaceAll('__NONCE__', n), n); }
+      if (p === '/terms' || p === '/privacy') { const t = p === '/terms' ? ['শর্তাবলী', TERMS] : ['গোপনীয়তা নীতি', PRIVACY]; return html(LEGAL.replaceAll('__TITLE__', t[0]).replace('__BODY__', t[1]), rand(16)); }
       if (p.startsWith('/api/')) {
         if (await limited(env, 'dash:' + ip, 300, 60)) return E('rate limit', 429);
         return await dashApi(env, ctx, req, url, p);
