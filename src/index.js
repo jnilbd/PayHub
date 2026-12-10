@@ -834,7 +834,7 @@ export default {
         if (await limited(env, 'dash:' + ip, 300, 60)) return E('rate limit', 429);
         return await dashApi(env, ctx, req, url, p);
       }
-      if (p === '/robots.txt') return new Response('User-agent: *\nDisallow: /\n', { headers: { 'Content-Type': 'text/plain' } });
+      if (p === '/robots.txt') return new Response('User-agent: *\nDisallow: /api/\nDisallow: /v1/\nDisallow: /c/\nDisallow: /l/\nDisallow: /receipt/\nDisallow: /qr/\nDisallow: /cb/\nDisallow: /ipn/\nDisallow: /device/\nDisallow: /app\nDisallow: /dashboard\nAllow: /\n', { headers: { 'Content-Type': 'text/plain' } });
       if (p === '/health') return J({ ok: true });
       return E('not found', 404);
     } catch (e) {
